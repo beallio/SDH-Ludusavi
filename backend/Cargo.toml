@@ -12,7 +12,7 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
-decky-plugin = { git = "https://github.com/beallio/decky-loader", rev = "192cedc66682a8319e039b05093a3b7e06f8824c", package = "decky-plugin" }
+decky-plugin = { git = "https://github.com/beallio/decky-loader", rev = "58072a72566942368897f88485f0c61cf4afd213", package = "decky-plugin" }
 libc = "0.2"
 log = "0.4"
 quick-xml = "0.38"

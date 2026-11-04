@@ -1,4 +1,4 @@
-# Source: decky-loader backend-rust/decky-plugin/shim/main.py at revision 192cedc.
+# Source: decky-loader backend-rust/decky-plugin/shim/main.py at revision 58072a7.
 # SPDX-License-Identifier: 0BSD
 """Runs a native plugin backend on the upstream Python Decky Loader.
 
