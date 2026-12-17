@@ -120,7 +120,7 @@ dependencies = [
 [[package]]
 name = "decky-plugin"
 version = "0.1.0"
-source = "git+https://github.com/beallio/decky-loader?rev=192cedc66682a8319e039b05093a3b7e06f8824c#192cedc66682a8319e039b05093a3b7e06f8824c"
+source = "git+https://github.com/beallio/decky-loader?rev=8e591b09aa3aa80fc9e3a7bfbbf5924c4646f0ad#8e591b09aa3aa80fc9e3a7bfbbf5924c4646f0ad"
 dependencies = [
  "libc",
  "log",
