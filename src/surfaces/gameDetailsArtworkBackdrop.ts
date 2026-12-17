@@ -138,7 +138,8 @@ export function isStatusPaintMeasurement(record: MutationRecord): boolean {
 export function measureStatusBandPaint<T>(element: HTMLElement, measure: () => T): T {
   const style = element.style;
   if (element.getAttribute?.(PAINT_SUPPRESSED_MARKER) !== "true" || style?.getPropertyValue("opacity") !== "0") return measure();
-  const priority = style.getPropertyPriority?.("opacity") ?? "";
+  // Some DOM shims expose unknown members as style properties (strings), so check the type.
+  const priority = typeof style.getPropertyPriority === "function" ? style.getPropertyPriority("opacity") : "";
   paintMeasurements.add(element);
   style.removeProperty("opacity");
   try {
