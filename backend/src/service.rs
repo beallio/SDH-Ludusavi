@@ -468,7 +468,17 @@ impl BackendService {
                     .as_i64()
                     .and_then(|pid| i32::try_from(pid).ok())
                     .ok_or_else(|| "PID must be an integer".to_owned())?;
-                Ok(self.watchdog.pause(pid))
+                let result = self.watchdog.pause(pid);
+                if result["status"] == "failed" {
+                    let reason = result["message"].as_str().unwrap_or_default();
+                    self.log(
+                        "warning",
+                        &format!("Launch gate unavailable for PID {pid}: {reason}"),
+                        Some("launch_gate"),
+                        None,
+                    );
+                }
+                Ok(result)
             }
             "renew_game_process_pause" => {
                 expect_args(method, args, 2)?;
@@ -1949,6 +1959,25 @@ esac
         let unreadable_cache = fs::read(&service.cache_path).unwrap();
         assert!(service.set_shortcut_id(456).is_err());
         assert_eq!(fs::read(&service.cache_path).unwrap(), unreadable_cache);
+    }
+
+    #[tokio::test]
+    async fn failed_launch_gate_reason_reaches_view_logs() {
+        let (_directory, service) = test_service();
+        let result = service.dispatch("pause_game_process", vec![json!(1)]).await;
+        assert_eq!(result["status"], "failed");
+        let Value::Array(logs) = service.get_recent_logs() else {
+            panic!("recent logs must be an array");
+        };
+        let entry = logs
+            .iter()
+            .find(|entry| entry["operation"] == "launch_gate")
+            .expect("gate failure must be in the in-app log");
+        assert_eq!(entry["level"], "warning");
+        assert_eq!(
+            entry["message"],
+            "Launch gate unavailable for PID 1: PID is outside the safe process range"
+        );
     }
 
     #[tokio::test]
