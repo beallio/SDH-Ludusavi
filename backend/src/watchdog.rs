@@ -162,6 +162,17 @@ impl Default for ProcessWatchdog {
 
 impl ProcessWatchdog {
     pub fn pause(&self, pid: i32) -> Value {
+        let result = self.acquire_lease(pid);
+        if result["status"] == "failed" {
+            log::warn!(
+                "Launch gate unavailable for PID {pid}: {}",
+                result["message"].as_str().unwrap_or_default()
+            );
+        }
+        result
+    }
+
+    fn acquire_lease(&self, pid: i32) -> Value {
         if let Err(message) = validate_pid(pid) {
             return json!({"status":"failed", "message":message});
         }
