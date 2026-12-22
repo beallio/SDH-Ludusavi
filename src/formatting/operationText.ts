@@ -1,5 +1,17 @@
 import type { LifecycleCheckResult, OperationResult } from "../types";
 
+const FAILURE_TEXT_LIMIT = 80;
+
+/** Shorten a failure for the screen. View Logs keeps the full text, including the file path. */
+export function conciseFailure(message: string): string {
+  const text = message
+    .replace(/^Error: /, "")
+    .split(/\. |, so |; |: \//)[0]
+    .trim()
+    .replace(/\.$/, "");
+  return text.length > FAILURE_TEXT_LIMIT ? `${text.slice(0, FAILURE_TEXT_LIMIT - 1).trimEnd()}…` : text;
+}
+
 export function getLastOperationText(
   status: string,
   reason: string | null,
@@ -12,7 +24,7 @@ export function getLastOperationText(
     case "restored":
       return "Restore complete";
     case "failed": {
-      const err = message || reason;
+      const err = message ? conciseFailure(message) : reason;
       return err ? `Failed — ${err}` : "Failed — check logs";
     }
     case "skipped": {
@@ -95,7 +107,7 @@ export function summarizeOperationResult(
     }
   }
   if (result.status === "failed") {
-    return `${label} failed: ${result.message ?? "unknown error"}`;
+    return `${label} failed: ${result.message ? conciseFailure(result.message) : "unknown error"}`;
   }
   const action = result.status === "backed_up" ? "Backup" : "Restore";
   return `${action} completed for ${result.game}`;

@@ -114,6 +114,8 @@ If the plugin does not start after installing the 0.5.0 ZIP, restart Decky or St
 then check **View Logs** and report the loader version and any startup error. Do not
 delete your Ludusavi backup folder to troubleshoot the plugin.
 
+If a game's backup history file (`mapping.yaml`, in that game's folder inside the backup folder) is missing or damaged, Ludusavi stops backing up that game so that it does not overwrite the backups you already have. The message in **View Logs** names the file. Restore that file if you have a copy, or move that game's folder out of the backup folder to a safe place and choose **Force Backup** to start again. Do not delete the file or your backup folder.
+
 ## License
 
 Project code is available under the MIT License. Some code from decky-ludusavi and the Decky plugin template uses the BSD-3-Clause license, and bundled components keep their own licenses. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for details. Developer information is in [DEVELOPMENT.md](DEVELOPMENT.md).

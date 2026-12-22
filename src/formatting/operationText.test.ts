@@ -1,5 +1,46 @@
 import { describe, it, expect } from "vitest";
-import { getLastOperationText } from "./operationText";
+import { conciseFailure, getLastOperationText, summarizeOperationResult } from "./operationText";
+
+describe("conciseFailure", () => {
+  it.each([
+    [
+      "Error: This game's backup history file is missing, so it will not be backed up. Restore this file or move the game's backup folder to continue: /backups/Dr. Mario/mapping.yaml",
+      "This game's backup history file is missing",
+    ],
+    [
+      "Error: Unable to read this game's backup history, so it will not be backed up. Repair this file or move the game's backup folder to continue: /backups/Game/mapping.yaml (while parsing)",
+      "Unable to read this game's backup history",
+    ],
+    [
+      "Restore aborted: Backup file not found or not a regular file: /backups/Game/drive-0/save.dat",
+      "Restore aborted: Backup file not found or not a regular file",
+    ],
+    [
+      "Ludusavi command failed with exit code 1: Some entries failed to process; look for FAILED in the output for details. Double check",
+      "Ludusavi command failed with exit code 1: Some entries failed to process",
+    ],
+    ["No such file or directory (os error 2)", "No such file or directory (os error 2)"],
+    ["Failed to connect.", "Failed to connect"],
+  ])("shortens %s", (message, expected) => {
+    expect(conciseFailure(message)).toBe(expected);
+  });
+
+  it("limits a message without a natural break", () => {
+    const text = conciseFailure("word ".repeat(60));
+    expect(text.length).toBeLessThanOrEqual(80);
+    expect(text.endsWith("…")).toBe(true);
+  });
+
+  it("is used for toasts and the last operation", () => {
+    const message = "Error: This game's backup history file is missing, so it will not be backed up. Restore it: /b/mapping.yaml";
+    expect(summarizeOperationResult({ status: "failed", game: "Hades", message }, "Backup")).toBe(
+      "Backup failed: This game's backup history file is missing"
+    );
+    expect(getLastOperationText("failed", null, message, "backup")).toBe(
+      "Failed — This game's backup history file is missing"
+    );
+  });
+});
 
 describe("getLastOperationText", () => {
   it("should format backup local_current correctly", () => {

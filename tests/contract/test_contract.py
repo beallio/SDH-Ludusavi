@@ -2741,13 +2741,9 @@ def test_unload_kills_restore_group_before_releasing_paused_child(
             cleanup.callback(server.release_watch_event.set)
 
 
-@pytest.mark.contract_operations
-@pytest.mark.contract_lifecycle
-@pytest.mark.real_ludusavi
-def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
+def _start_real_ludusavi_harness(
     monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
-) -> None:
+) -> tuple[ContractHarness, Path]:
     binary = os.environ.get("SDH_CONTRACT_LUDUSAVI_BIN")
     if not binary:
         message = "SDH_CONTRACT_LUDUSAVI_BIN is required for the real_ludusavi tier"
@@ -2766,6 +2762,17 @@ def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
     config_data["customGames"][0]["files"] = [str(save)]
     config.write_text(json.dumps(config_data), encoding="utf-8")
     harness.start()
+    return harness, save
+
+
+@pytest.mark.contract_operations
+@pytest.mark.contract_lifecycle
+@pytest.mark.real_ludusavi
+def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    harness, save = _start_real_ludusavi_harness(monkeypatch)
     try:
         versions = rpc(harness, "get_versions")
         assert versions.get("ludusavi") == "0.31.0", versions
@@ -2855,6 +2862,51 @@ def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
             )
             == restore_count
         )
+    finally:
+        harness.close()
+
+
+@pytest.mark.contract_operations
+@pytest.mark.contract_lifecycle
+@pytest.mark.real_ludusavi
+def test_real_ludusavi_missing_backup_history_file_reports_ludusavi_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, save = _start_real_ludusavi_harness(monkeypatch)
+    try:
+        save.write_bytes(b"contract save version A\x00\n")
+        assert rpc(harness, "force_backup", GAME)["status"] == "backed_up"
+        mapping_path = next(harness.backup_root.rglob("mapping.yaml"))
+        mapping_path.unlink()
+
+        save.write_bytes(b"contract save version B\x00\n")
+        backup_ok, backup_result = harness.call("force_backup", GAME)
+        assert backup_ok, backup_result
+        assert backup_result["status"] == "failed", backup_result
+        message = backup_result["message"]
+        assert "backup history file is missing" in message
+        assert str(mapping_path) in message
+        assert "exit code" not in message
+        assert save.read_bytes() == b"contract save version B\x00\n"
+        assert any(
+            b"contract save version A\x00\n" in path.read_bytes()
+            for path in harness.backup_root.rglob("*")
+            if path.is_file()
+        )
+
+        history = rpc(harness, "get_game_history")[GAME]
+        assert history["last_failure"]["status"] == "failed"
+        assert history["last_failure"]["message"] == message
+
+        rpc(harness, "update_settings", {"kind": "auto_sync", "enabled": True})
+        exit_result = rpc(harness, "backup_game_on_exit", GAME, APP_ID)
+        assert exit_result["status"] == "failed", exit_result
+        logged = [
+            entry["operation"]
+            for entry in rpc(harness, "get_recent_logs")
+            if entry["message"] == message and entry["game_name"] == GAME
+        ]
+        assert logged == ["force_backup", "backup_game_on_exit"]
     finally:
         harness.close()
 

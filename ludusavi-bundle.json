@@ -1,18 +1,18 @@
 {
-  "version": "v0.31.0-beallio.1",
+  "version": "v0.31.0-beallio.2",
   "source_repo": "https://github.com/beallio/ludusavi",
-  "commit": "f295e0996d708ceff74dec064bf7ff7487916d3f",
+  "commit": "a47e7743c1f3effce4118ce020e2c774b8c5f9f8",
   "archive": {
-    "url": "https://github.com/beallio/ludusavi/releases/download/v0.31.0-beallio.1/ludusavi-v0.31.0-beallio.1-linux.tar.gz",
-    "sha256": "6a758f440567e27be30c1e2785022c02df92f01527a8aa49976755a31b9dfcfe"
+    "url": "https://github.com/beallio/ludusavi/releases/download/v0.31.0-beallio.2/ludusavi-v0.31.0-beallio.2-linux.tar.gz",
+    "sha256": "e2243bc8b725a0cfaa5f733adfabfa1301611935ffd72edec0c645bef959c74a"
   },
   "license": {
-    "url": "https://github.com/beallio/ludusavi/releases/download/v0.31.0-beallio.1/ludusavi-v0.31.0-beallio.1-LICENSE.txt",
+    "url": "https://github.com/beallio/ludusavi/releases/download/v0.31.0-beallio.2/ludusavi-v0.31.0-beallio.2-LICENSE.txt",
     "sha256": "dba5a9bdc2280142b90a68fcd76134f48e6c765f14bfde7356b19b55370b27aa"
   },
   "third_party": {
-    "url": "https://github.com/beallio/ludusavi/releases/download/v0.31.0-beallio.1/ludusavi-v0.31.0-beallio.1-third-party.txt",
-    "sha256": "2af39935ebf6516127643404ff60803ed7b0d2a45e8713625b5559750503451c"
+    "url": "https://github.com/beallio/ludusavi/releases/download/v0.31.0-beallio.2/ludusavi-v0.31.0-beallio.2-third-party.txt",
+    "sha256": "f6ccb7325d5d41c77477f1af5f832de9eeb7b3a30fbabe9541659e477dfe325b"
   },
-  "binary_sha256": "a65b8ce759ba90e79e1011afba333d6244a3628575e1e89b85d77de74056ba98"
+  "binary_sha256": "37405195d8b715c90573387435481adf6bc57a33838e24db494997ffc6b83b6a"
 }

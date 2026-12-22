@@ -299,11 +299,13 @@ impl ProcessManager {
             }
         } else if let Some(status) = status {
             if !status.success() {
-                Err(format!(
-                    "Ludusavi command failed with exit code {}: {}",
-                    status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&stderr).trim()
-                ))
+                Err(ludusavi_error_message(&stdout).unwrap_or_else(|| {
+                    format!(
+                        "Ludusavi command failed with exit code {}: {}",
+                        status.code().unwrap_or(-1),
+                        String::from_utf8_lossy(&stderr).trim()
+                    )
+                }))
             } else if text {
                 Ok(String::from_utf8_lossy(&stdout).into_owned())
             } else {
@@ -454,5 +456,67 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "child-finished");
         assert!(processes.groups_exited());
+    }
+    fn run_script(script: &str, argument: &str) -> Result<String, String> {
+        let args = ["-c".into(), script.into(), "sh".into(), argument.into()];
+        ProcessManager::default().run_at(Path::new("/bin/sh"), &args, Duration::from_secs(2), true)
+    }
+    #[test]
+    fn failed_command_reports_ludusavi_item_error_message() {
+        let json = r#"{"errors":{"someGamesFailed":true},"overall":{},"games":{"Brotato":{"decision":"Processed","change":"New","files":{"/path/save":{"failed":true,"error":{"message":"Error: This game's backup history file is missing"}}},"registry":{}}}}"#;
+        let error = run_script(
+            "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+            json,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Error: This game's backup history file is missing");
+    }
+    #[test]
+    fn failed_command_without_usable_item_message_keeps_stderr_error() {
+        let expected = "Ludusavi command failed with exit code 1: stderr text";
+        let cases = [
+            "not json",
+            r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":false}}}}}"#,
+            r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":true}}}}}"#,
+            r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":true,"error":{"message":""}}}}}}"#,
+        ];
+        for json in cases {
+            let error = run_script(
+                "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+                json,
+            )
+            .unwrap_err();
+            assert_eq!(error, expected, "{json}");
+        }
+    }
+    #[test]
+    fn failed_command_reports_ludusavi_registry_item_error_message() {
+        let json = r#"{"games":{"Brotato":{"files":{},"registry":{"HKEY_CURRENT_USER\\Software\\Game":{"failed":true,"error":{"message":"Registry save denied"}}}}}}"#;
+        let error = run_script(
+            "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+            json,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Registry save denied");
+    }
+    #[test]
+    fn failed_command_skips_failed_items_without_usable_message() {
+        for json in [
+            r#"{"games":{"First":{"files":{"/a":{"failed":true,"error":{"message":""}}}},"Second":{"files":{"/b":{"failed":true,"error":{"message":"Save denied"}}}}}}"#,
+            r#"{"games":{"Game":{"files":{"/a":{"failed":true},"/b":{"failed":true,"error":{"message":"Save denied"}}}}}}"#,
+        ] {
+            let error = run_script(
+                "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+                json,
+            )
+            .unwrap_err();
+            assert_eq!(error, "Save denied", "{json}");
+        }
+    }
+    #[test]
+    fn successful_command_returns_stdout_even_with_failed_item() {
+        let json = r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":true,"error":{"message":"Ignored"}}}}}}"#;
+        let output = run_script("printf '%s\\n' \"$1\"", json).unwrap();
+        assert_eq!(output, format!("{json}\n"));
     }
 }
