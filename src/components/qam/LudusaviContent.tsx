@@ -19,7 +19,7 @@ import {
 } from "../../api/ludusaviRpc";
 import { LogModal, LudusaviLogModal } from "../LogModal";
 import { PluginUpdateSection } from "../PluginUpdateSection";
-import { summarizeOperationResult } from "../../formatting/operationText";
+import { failureToastText, summarizeOperationResult } from "../../formatting/operationText";
 import type { PluginRuntime } from "../../runtime/pluginRuntime";
 import {
   defaultSettings,
@@ -456,7 +456,7 @@ export function LudusaviContent({
         ludusaviStore,
         "failures_errors",
         `SDH-Ludusavi ${label} failed`,
-        error instanceof Error ? error.message : String(error),
+        failureToastText(error instanceof Error ? error.message : String(error), label),
         <FaExclamationTriangle />
       );
     } finally {
@@ -537,7 +537,7 @@ export function LudusaviContent({
         ludusaviStore,
         "failures_errors",
         `SDH-Ludusavi ${label} failed`,
-        error instanceof Error ? error.message : String(error),
+        failureToastText(error instanceof Error ? error.message : String(error), label),
         <FaExclamationTriangle />
       );
     } finally {
