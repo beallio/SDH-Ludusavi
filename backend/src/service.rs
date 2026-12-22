@@ -199,7 +199,8 @@ impl BackendService {
             return unloading_reply(method);
         };
         let service = Arc::clone(self);
-        match tokio::task::spawn_blocking(move || {
+        let game_name = args.first().and_then(Value::as_str).map(str::to_owned);
+        let reply = match tokio::task::spawn_blocking(move || {
             let _call = call;
             service.invoke(method, &args)
         })
@@ -208,7 +209,21 @@ impl BackendService {
             Ok(Ok(result)) => result,
             Ok(Err(message)) => failed_dispatch_reply(method, message),
             Err(error) => failed_dispatch_reply(method, format!("{method} failed: {error}")),
+        };
+        // The UI shortens these messages, so View Logs must keep the full text.
+        if matches!(
+            method,
+            "force_backup"
+                | "force_restore"
+                | "restore_backup_version"
+                | "backup_game_on_exit"
+                | "restore_game_on_start"
+        ) && reply["status"] == "failed"
+            && let Some(message) = reply["message"].as_str()
+        {
+            self.log("error", message, Some(method), game_name.as_deref());
         }
+        reply
     }
 
     pub async fn shutdown(&self) -> bool {

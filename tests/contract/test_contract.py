@@ -2897,6 +2897,16 @@ def test_real_ludusavi_missing_backup_history_file_reports_ludusavi_reason(
         history = rpc(harness, "get_game_history")[GAME]
         assert history["last_failure"]["status"] == "failed"
         assert history["last_failure"]["message"] == message
+
+        rpc(harness, "update_settings", {"kind": "auto_sync", "enabled": True})
+        exit_result = rpc(harness, "backup_game_on_exit", GAME, APP_ID)
+        assert exit_result["status"] == "failed", exit_result
+        logged = [
+            entry["operation"]
+            for entry in rpc(harness, "get_recent_logs")
+            if entry["message"] == message and entry["game_name"] == GAME
+        ]
+        assert logged == ["force_backup", "backup_game_on_exit"]
     finally:
         harness.close()
 
