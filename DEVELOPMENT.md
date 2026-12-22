@@ -124,7 +124,7 @@ Ludusavi or `systemctl`. Gate fixtures use real user-systemd transient units wit
 marker, invocation identity, and ten-minute runtime limit. They refuse a pre-existing unit and
 register independent cleanup before launch, including when the `systemd-run` client exits early.
 The optional real tier uses the pinned fork binary from `ludusavi-bundle.json`
-(release `v0.31.0-beallio.1`, reporting Ludusavi version 0.31.0):
+(release `v0.31.0-beallio.2`, reporting Ludusavi version 0.31.0):
 
 ```bash
 SDH_CONTRACT_LUDUSAVI_BIN=/path/to/ludusavi SDH_CONTRACT_REQUIRE_REAL=1 \
