@@ -1,6 +1,7 @@
 import { useCallback, type ReactNode } from "react";
 import type { LogEntry, OperationStatus, RefreshResult, RpcResult, RpcStatus } from "../../types";
 import { log, logUiEvent } from "../../utils/logging";
+import { failureToastText } from "../../formatting/operationText";
 
 export type UseGameRefreshOptions = {
   gamesCount: number;
@@ -50,7 +51,7 @@ export function useGameRefresh({
         logRpcStatus(result, "refresh");
         notifyFailure(
           "SDH-Ludusavi refresh failed",
-          result.message || "Failed to refresh games",
+          failureToastText(result.message, "Refresh"),
           icons.warning
         );
       } else if (applyRefreshResult(result)) {
@@ -90,7 +91,7 @@ export function useGameRefresh({
       log("error", `Manual refresh failed: ${error}`);
       notifyFailure(
         "SDH-Ludusavi refresh failed",
-        error instanceof Error ? error.message : String(error),
+        failureToastText(error instanceof Error ? error.message : String(error), "Refresh"),
         icons.warning
       );
     } finally {

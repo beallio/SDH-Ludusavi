@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { conciseFailure, getLastOperationText, summarizeOperationResult } from "./operationText";
+import { conciseFailure, failureToastText, getLastOperationText, summarizeOperationResult } from "./operationText";
 
 describe("conciseFailure", () => {
   it.each([
@@ -19,6 +19,10 @@ describe("conciseFailure", () => {
       "Ludusavi command failed with exit code 1: Some entries failed to process; look for FAILED in the output for details. Double check",
       "Ludusavi command failed with exit code 1: Some entries failed to process",
     ],
+    [
+      "Error: Unable to save this game's backup history to /backups/Game/mapping.yaml (Permission denied (os error 13))",
+      "Unable to save this game's backup history",
+    ],
     ["No such file or directory (os error 2)", "No such file or directory (os error 2)"],
     ["Failed to connect.", "Failed to connect"],
   ])("shortens %s", (message, expected) => {
@@ -34,11 +38,44 @@ describe("conciseFailure", () => {
   it("is used for toasts and the last operation", () => {
     const message = "Error: This game's backup history file is missing, so it will not be backed up. Restore it: /b/mapping.yaml";
     expect(summarizeOperationResult({ status: "failed", game: "Hades", message }, "Backup")).toBe(
-      "Backup failed: This game's backup history file is missing"
+      "Backup history file is missing"
     );
     expect(getLastOperationText("failed", null, message, "backup")).toBe(
       "Failed — This game's backup history file is missing"
     );
+  });
+});
+
+describe("failureToastText", () => {
+  it.each([
+    [
+      "Error: This game's backup history file is missing, so it will not be backed up. Restore this file: /b/mapping.yaml",
+      "Backup",
+      "Backup history file is missing",
+    ],
+    [
+      "Error: Unable to read this game's backup history, so it will not be backed up. Repair this file: /b/mapping.yaml",
+      "Auto-sync",
+      "Backup history file is unreadable",
+    ],
+    [
+      "Restore aborted: Backup file not found or not a regular file: /b/save.dat",
+      "Restore",
+      "A backup file is missing",
+    ],
+    [
+      "Ludusavi is not available: the bundled copy could not run and the Ludusavi Flatpak was not found",
+      "Refresh",
+      "Ludusavi is not available",
+    ],
+    ["Save denied", "Backup", "Backup failed: Save denied"],
+    ["Could not confirm Ludusavi exit", "Backup", "Could not confirm Ludusavi exit"],
+    ["No such file or directory (os error 2)", "Backup", "Backup failed. See View Logs"],
+    ["Launch gate was lost before save synchronization finished.", "Auto-sync", "Auto-sync failed. See View Logs"],
+    [undefined, "Backup", "Backup failed. See View Logs"],
+  ])("fits %s in a toast", (message, label, expected) => {
+    expect(failureToastText(message, label)).toBe(expected);
+    expect(expected.length).toBeLessThanOrEqual(36);
   });
 });
 

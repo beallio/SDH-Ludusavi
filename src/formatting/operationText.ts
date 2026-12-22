@@ -6,10 +6,28 @@ const FAILURE_TEXT_LIMIT = 80;
 export function conciseFailure(message: string): string {
   const text = message
     .replace(/^Error: /, "")
-    .split(/\. |, so |; |: \//)[0]
+    .split(/\. |, so |; |(?::| to) \//)[0]
     .trim()
     .replace(/\.$/, "");
   return text.length > FAILURE_TEXT_LIMIT ? `${text.slice(0, FAILURE_TEXT_LIMIT - 1).trimEnd()}…` : text;
+}
+
+// A Steam toast shows about 38 characters of its body on one line.
+const TOAST_TEXT_LIMIT = 36;
+
+const TOAST_REASONS: [RegExp, string][] = [
+  [/backup history file is missing/i, "Backup history file is missing"],
+  [/unable to read this game's backup history/i, "Backup history file is unreadable"],
+  [/backup file not found/i, "A backup file is missing"],
+  [/^Ludusavi is not available/i, "Ludusavi is not available"],
+];
+
+/** Fit a failure in a toast. The caller logs the full message for View Logs. */
+export function failureToastText(message: string | null | undefined, label: string): string {
+  const reason =
+    TOAST_REASONS.find(([pattern]) => pattern.test(message ?? ""))?.[1] ?? conciseFailure(message ?? "");
+  const text = [`${label} failed: ${reason}`, reason].find((option) => option.length <= TOAST_TEXT_LIMIT);
+  return reason && text ? text : `${label} failed. See View Logs`;
 }
 
 export function getLastOperationText(
@@ -107,7 +125,7 @@ export function summarizeOperationResult(
     }
   }
   if (result.status === "failed") {
-    return `${label} failed: ${result.message ? conciseFailure(result.message) : "unknown error"}`;
+    return failureToastText(result.message, label);
   }
   const action = result.status === "backed_up" ? "Backup" : "Restore";
   return `${action} completed for ${result.game}`;
