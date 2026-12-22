@@ -1089,22 +1089,31 @@ fn conflict_metadata(client: &LudusaviClient, game: &str) -> Value {
     })
 }
 
+fn failed_game_items(game: &Value) -> impl Iterator<Item = &Value> {
+    ["files", "registry"]
+        .into_iter()
+        .filter_map(|collection| game.get(collection).and_then(Value::as_object))
+        .flat_map(|items| items.values())
+        .filter(|item| item.get("failed").and_then(Value::as_bool) == Some(true))
+}
+
 fn game_error(game: &Value) -> Option<String> {
-    for collection in ["files", "registry"] {
-        if let Some(items) = game.get(collection).and_then(Value::as_object) {
-            for item in items.values() {
-                if item.get("failed").and_then(Value::as_bool) == Some(true) {
-                    return Some(
-                        item.get("error")
-                            .filter(|error| json_truthy(error))
-                            .map(python_string)
-                            .unwrap_or_else(|| "Ludusavi reported a failed item".to_owned()),
-                    );
-                }
-            }
-        }
-    }
-    None
+    failed_game_items(game).next().map(|item| {
+        item.get("error")
+            .filter(|error| json_truthy(error))
+            .map(python_string)
+            .unwrap_or_else(|| "Ludusavi reported a failed item".to_owned())
+    })
+}
+
+fn ludusavi_error_message(output: &[u8]) -> Option<String> {
+    let output: Value = serde_json::from_slice(output).ok()?;
+    game_objects(&output).ok()?.values().find_map(|game| {
+        failed_game_items(game)
+            .filter_map(|item| item.pointer("/error/message").and_then(Value::as_str))
+            .find(|message| !message.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 fn json_truthy(value: &Value) -> bool {
