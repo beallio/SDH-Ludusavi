@@ -138,6 +138,26 @@ jobs:
         with:
           name: dry-run-artifacts
           path: out/
+
+      # publish-pr-build.yml publishes this ZIP for the Testing page in Decky Loader.
+      - name: Build Pull Request Package
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_OUTPUT: ${{ runner.temp }}/pr-package
+        run: |
+          PR_VERSION="$(jq -r .version package.json)-dev.pr${PR_NUMBER}.g${PR_HEAD_SHA::7}"
+          ./run.sh uv run python scripts/package_plugin.py --release --release-version "$PR_VERSION" --output-dir "$PR_OUTPUT"
+          ./run.sh uv run python scripts/validate_plugin_zip.py "$PR_OUTPUT/SDH-Ludusavi.zip" --expected-version "$PR_VERSION" --expected-name SDH-Ludusavi
+
+      - name: Upload Pull Request Package
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdh-ludusavi-pr
+          path: ${{ runner.temp }}/pr-package/SDH-Ludusavi.zip
+          if-no-files-found: error
   rust-backend:
     name: Native Rust Backend and Core Contract
     runs-on: ubuntu-24.04
