@@ -119,3 +119,5 @@ delete your Ludusavi backup folder to troubleshoot the plugin.
 ## License
 
 Project code is available under the MIT License. Some code from decky-ludusavi and the Decky plugin template uses the BSD-3-Clause license, and bundled components keep their own licenses. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for details. Developer information is in [DEVELOPMENT.md](DEVELOPMENT.md).
+
+<!-- Test of the pull request builds; this pull request will be closed. -->
