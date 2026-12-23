@@ -317,6 +317,7 @@ impl LudusaviOperations {
                 .as_ref()
                 .ok()
                 .and_then(|value| game_objects(value).ok());
+            let mut prefetched_backups: Option<Value> = None;
             let recency = match preview_games {
                 Some(games) if games.is_empty() => "no_backup",
                 Some(games) if games.contains_key(name) => {
@@ -325,7 +326,9 @@ impl LudusaviOperations {
                 // Failed or unexpected preview: the two-step decision, reusing that same preview
                 // so a retry can neither change the answer nor add another timeout.
                 _ => {
-                    let backups = game_objects(&client.backups(Some(name))?)?;
+                    let backups_output = client.backups(Some(name))?;
+                    let backups = game_objects(&backups_output)?;
+                    prefetched_backups = Some(backups_output);
                     if backups
                         .get(name)
                         .and_then(|game| game.get("backups"))
@@ -343,7 +346,7 @@ impl LudusaviOperations {
             let metadata = if matches!(recency, "backup_newer" | "local_current") {
                 json!({})
             } else {
-                conflict_metadata(&client, name)
+                conflict_metadata(&client, name, prefetched_backups)
             };
             Ok(json!({"recency":recency, "metadata":metadata}))
         })
@@ -1018,11 +1021,28 @@ fn restore_recency(change: Option<&Value>) -> &'static str {
         RestorePreview::Ambiguous => "ambiguous",
     }
 }
-fn conflict_metadata(client: &LudusaviClient, game: &str) -> Value {
+fn conflict_metadata(
+    client: &LudusaviClient,
+    game: &str,
+    prefetched_backups: Option<Value>,
+) -> Value {
     let mut local_modified_at = None;
     let mut backup_modified_at: Option<String> = None;
     let mut backup_path: Option<String> = None;
-    if let Ok(output) = client.backups(Some(game))
+    let (backups_result, preview_result) = if let Some(output) = prefetched_backups {
+        (Ok(output), client.backup_preview(Some(game)))
+    } else {
+        let (backups, preview) = thread::scope(|scope| {
+            let backups = scope.spawn(|| client.backups(Some(game)));
+            let preview = scope.spawn(|| client.backup_preview(Some(game)));
+            (backups.join(), preview.join())
+        });
+        (
+            backups.unwrap_or_else(|_| Err("Ludusavi backups worker panicked".to_owned())),
+            preview.unwrap_or_else(|_| Err("Ludusavi preview worker panicked".to_owned())),
+        )
+    };
+    if let Ok(output) = backups_result
         && let Ok(games) = game_objects(&output)
         && let Some(data) = games.get(game)
     {
@@ -1045,7 +1065,7 @@ fn conflict_metadata(client: &LudusaviClient, game: &str) -> Value {
             }
         }
     }
-    if let Ok(output) = client.backup_preview(Some(game))
+    if let Ok(output) = preview_result
         && let Ok(games) = game_objects(&output)
         && let Some(files) = games
             .get(game)
@@ -1581,5 +1601,183 @@ mod tests {
     #[test]
     fn normalization_uses_full_unicode_case_folding() {
         assert_eq!(normalize_game_name("Straße"), "strasse");
+    }
+
+    fn setup_operations_with_script(
+        directory: &std::path::Path,
+        script_body: &str,
+    ) -> LudusaviOperations {
+        use std::os::unix::fs::PermissionsExt;
+        let cache_path = directory.join("cache.json");
+        let operations = LudusaviOperations::new(
+            cache_path.clone(),
+            Arc::new(StateLock::new(&cache_path).unwrap()),
+            &serde_json::Map::new(),
+            json!({}),
+            LudusaviPaths::new(directory, directory, None),
+        );
+        let fake = directory.join("fake-flatpak");
+        std::fs::write(&fake, format!("#!/bin/sh\n{script_body}")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        operations.use_ludusavi_test_command(fake);
+        operations
+    }
+
+    #[test]
+    fn conflict_metadata_queries_backups_and_preview_concurrently() {
+        let directory = tempfile::tempdir().unwrap();
+        let save_path = directory.path().join("save.dat");
+        std::fs::write(&save_path, b"save").unwrap();
+        let backups_ready = directory.path().join("backups.ready");
+        let preview_ready = directory.path().join("preview.ready");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+cmd="$*"
+case "$cmd" in
+  "restore --preview --force Hades --api")
+    echo '{{"games":{{"Hades":{{"change":"Different"}}}}}}'
+    ;;
+  "backups Hades --api")
+    : > "{backups_ready}"
+    i=0
+    while [ ! -f "{preview_ready}" ] && [ "$i" -lt 150 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    [ -f "{preview_ready}" ] || exit 1
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  "backup --preview --force Hades --api")
+    : > "{preview_ready}"
+    i=0
+    while [ ! -f "{backups_ready}" ] && [ "$i" -lt 150 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    [ -f "{backups_ready}" ] || exit 1
+    printf '{{"games":{{"Hades":{{"files":{{"%s":{{}}}}}}}}}}\n' '{save}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            backups_ready = backups_ready.display(),
+            preview_ready = preview_ready.display(),
+            save = save_path.display(),
+        );
+        let operations = setup_operations_with_script(directory.path(), &script);
+        let result = operations.start_recency("Hades").unwrap();
+        assert_eq!(result["recency"], "backup_differs");
+        assert_eq!(result["metadata"]["backupPath"], "/backups/Hades");
+        assert_eq!(
+            result["metadata"]["backupModifiedAt"],
+            "2026-10-01T00:00:00Z"
+        );
+        assert!(result["metadata"]["localModifiedAt"].is_string());
+    }
+
+    #[test]
+    fn conflict_metadata_preserves_partial_failure_tolerance() {
+        for (backups_ok, preview_ok) in [(false, true), (true, false), (false, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let save_path = directory.path().join("save.dat");
+            std::fs::write(&save_path, b"save").unwrap();
+            let backups_branch = if backups_ok {
+                r#"echo '{"games":{"Hades":{"backupPath":"/backups/Hades","backups":[{"name":"b1","when":"2026-10-01T00:00:00Z"}]}}}'"#
+                    .to_owned()
+            } else {
+                "exit 1".to_owned()
+            };
+            let preview_branch = if preview_ok {
+                format!(
+                    r#"printf '{{"games":{{"Hades":{{"files":{{"{}":{{}}}}}}}}}}\n' '{}'"#,
+                    save_path.display(),
+                    save_path.display()
+                )
+            } else {
+                "exit 1".to_owned()
+            };
+            let script = format!(
+                r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+case "$*" in
+  "restore --preview --force Hades --api")
+    echo '{{"games":{{"Hades":{{"change":"Different"}}}}}}'
+    ;;
+  "backups Hades --api")
+    {backups_branch}
+    ;;
+  "backup --preview --force Hades --api")
+    {preview_branch}
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+            );
+            let operations = setup_operations_with_script(directory.path(), &script);
+            let result = operations.start_recency("Hades").unwrap();
+            assert_eq!(result["recency"], "backup_differs");
+            assert_eq!(result["metadata"]["backupPath"].is_string(), backups_ok);
+            assert_eq!(
+                result["metadata"]["backupModifiedAt"].is_string(),
+                backups_ok
+            );
+            assert_eq!(
+                result["metadata"]["localModifiedAt"].is_string(),
+                preview_ok
+            );
+        }
+    }
+
+    #[test]
+    fn start_recency_fallback_reuses_backups_listing_without_requerying() {
+        let directory = tempfile::tempdir().unwrap();
+        let save_path = directory.path().join("save.dat");
+        std::fs::write(&save_path, b"save").unwrap();
+        let call_log = directory.path().join("calls.log");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  "restore --preview --force Hades --api")
+    exit 1
+    ;;
+  "backups Hades --api")
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  "backup --preview --force Hades --api")
+    printf '{{"games":{{"Hades":{{"files":{{"%s":{{}}}}}}}}}}\n' '{save}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            log = call_log.display(),
+            save = save_path.display(),
+        );
+        let operations = setup_operations_with_script(directory.path(), &script);
+        let result = operations.start_recency("Hades").unwrap();
+        assert_eq!(result["recency"], "ambiguous");
+        assert_eq!(result["metadata"]["backupPath"], "/backups/Hades");
+        assert_eq!(
+            result["metadata"]["backupModifiedAt"],
+            "2026-10-01T00:00:00Z"
+        );
+        assert!(result["metadata"]["localModifiedAt"].is_string());
+        let logged = std::fs::read_to_string(&call_log).unwrap();
+        let backups_calls = logged
+            .lines()
+            .filter(|line| *line == "backups Hades --api")
+            .count();
+        assert_eq!(backups_calls, 1, "expected 1 backups call, got:\n{logged}");
     }
 }

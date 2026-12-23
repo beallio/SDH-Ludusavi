@@ -1615,8 +1615,8 @@ def test_game_start_check_uses_one_restore_preview(
         assert result["status"] == "conflict", result
     restore_previews = [command for command in commands if command[:2] == ["restore", "--preview"]]
     assert len(restore_previews) == 1, commands
-    used_backups = any(command[:1] == ["backups"] for command in commands)
-    assert used_backups == expects_backups_lookup, commands
+    used_backups = sum(command[:1] == ["backups"] for command in commands)
+    assert used_backups == (1 if expects_backups_lookup else 0), commands
     assert not any(
         command[:1] == ["restore"] and "--preview" not in command for command in commands
     ), "a start check ran a real restore"
