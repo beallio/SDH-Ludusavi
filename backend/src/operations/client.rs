@@ -1,4 +1,11 @@
 use super::*;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ConfigMarkerSnapshot {
+    pub(super) marker: i64,
+    pub(super) config_mtime: SystemTime,
+    pub(super) manifest_mtime: Option<SystemTime>,
+}
+
 pub(crate) struct LudusaviPaths {
     pub(crate) bundled: PathBuf,
     pub(crate) native_config: PathBuf,
@@ -346,22 +353,25 @@ impl LudusaviClient {
             .ok_or_else(|| "Ludusavi config path discovery returned no path".to_owned())
     }
 
-    pub(super) fn config_marker(&self) -> Result<i64, String> {
+    pub(super) fn config_marker_snapshot(&self) -> Result<ConfigMarkerSnapshot, String> {
         let config_path = self
             .config_path()?
             .canonicalize()
             .map_err(|error| error.to_string())?;
         let config_metadata = fs::metadata(&config_path).map_err(|error| error.to_string())?;
-        let mut mtimes = vec![
-            config_metadata
-                .modified()
-                .map_err(|error| error.to_string())?,
-        ];
+        let config_mtime = config_metadata
+            .modified()
+            .map_err(|error| error.to_string())?;
+        let mut mtimes = vec![config_mtime];
+        let mut manifest_mtime = None;
         for filename in ["cache.yaml", "manifest.yaml"] {
             if let Ok(metadata) = fs::metadata(config_path.with_file_name(filename))
                 && metadata.is_file()
                 && let Ok(modified) = metadata.modified()
             {
+                if filename == "manifest.yaml" {
+                    manifest_mtime = Some(modified);
+                }
                 mtimes.push(modified);
             }
         }
@@ -377,11 +387,20 @@ impl LudusaviClient {
             .collect::<Vec<_>>()
             .join(",");
         let digest = Sha256::digest(text.as_bytes());
-        Ok(i64::from_be_bytes(
+        let marker = i64::from_be_bytes(
             digest[..8]
                 .try_into()
                 .expect("SHA-256 has eight leading bytes"),
-        ))
+        );
+        Ok(ConfigMarkerSnapshot {
+            marker,
+            config_mtime,
+            manifest_mtime,
+        })
+    }
+
+    pub(super) fn config_marker(&self) -> Result<i64, String> {
+        Ok(self.config_marker_snapshot()?.marker)
     }
 
     pub(super) fn list_backups(&self, game: &str) -> Result<Value, String> {
