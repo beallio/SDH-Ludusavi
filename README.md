@@ -104,6 +104,8 @@ The plugin keeps Steam's original Play controls, status rows, and Activity posit
 
 Open **Updates** in SDH-Ludusavi to check for a new release or enable automatic checks. The plugin offers stable releases by default. **Receive development releases** is optional; those builds are for testing and may have bugs. When an update is available, Decky asks you to confirm the installation.
 
+If you installed a pull request test build from Decky's **Testing** page, SDH-Ludusavi treats it as a development build and can offer another version here. Installing that version replaces the test build.
+
 If the included Ludusavi cannot start, the plugin tries the Ludusavi Flatpak as a backup if it is installed. Discover in Desktop Mode can install the Flatpak. If neither copy works, check **View Logs** for details.
 
 If a game's page was open during an update and HLTB's times are missing, press **B** to return to Home or your library, then open the same game's page again. The updated display appears on that next visit; SDH-Ludusavi does not force the page to redraw. You do not need to launch a game or restart Steam.
