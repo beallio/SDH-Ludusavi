@@ -275,8 +275,8 @@ def test_pull_request_package_matches_what_the_publisher_looks_for() -> None:
     ci_name = re.search(r"^name: (.+)$", ci, re.MULTILINE)
     assert ci_name and f'workflows: ["{ci_name[1]}"]' in publisher
     # The publisher can write releases: it must use the default branch, never pull request code.
-    assert "ref: ${{ github.event.repository.default_branch }}" in publisher
-    assert "pull_request.head" not in publisher
+    refs = re.findall(r"\bref: (.*)", publisher)
+    assert refs == ["${{ github.event.repository.default_branch }}"]
 
 
 def test_release_workflow_publishes_authored_notes_with_generated_fallback() -> None:
