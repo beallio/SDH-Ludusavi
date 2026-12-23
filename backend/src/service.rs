@@ -1013,7 +1013,7 @@ impl BackendService {
             return self.skip_lifecycle("exit", game_name, "game_error");
         }
         match self.operations.backup_on_exit(game_name) {
-            Ok(result) => {
+            Ok((result, pre_mutation_marker)) => {
                 self.record_lifecycle_history(
                     game_name,
                     "backup",
@@ -1022,7 +1022,8 @@ impl BackendService {
                     None,
                     None,
                 );
-                self.operations.refresh_after_lifecycle(game_name);
+                self.operations
+                    .refresh_after_lifecycle(game_name, pre_mutation_marker);
                 self.log(
                     "info",
                     &format!("Backed up {game_name} after exit"),

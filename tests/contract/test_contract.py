@@ -1869,6 +1869,52 @@ def test_operations_logs_status_lock_and_local_update_state(backend: ContractHar
     assert rpc(backend, "get_operation_status")["is_running"] is False
 
 
+@pytest.mark.contract_operations
+def test_manual_and_exit_backups_preserve_cache_currency_until_external_change(
+    backend: ContractHarness,
+) -> None:
+    rpc(backend, "update_settings", {"kind": "auto_sync", "enabled": True})
+    backend.set_scenario(
+        {
+            "flatpak": {
+                "responses": {
+                    "backup": {"touch_cache": True},
+                }
+            }
+        }
+    )
+    rpc(backend, "refresh_games", True, "42,43")
+    assert rpc(backend, "is_game_cache_current", "42,43") is True
+
+    # Manual backup updates cache.yaml and runs a targeted refresh; neither the immediate
+    # app-id-less finalize refresh nor re-checking QAM currency should trigger a full scan.
+    assert rpc(backend, "force_backup", GAME)["status"] == "backed_up"
+    first_record = len(backend.fake_processes())
+    rpc(backend, "refresh_games", False)
+    assert rpc(backend, "is_game_cache_current", "42,43") is True
+    rpc(backend, "refresh_games", False, "42,43")
+    assert backend.fake_processes()[first_record:] == []
+
+    # Exit backup updates cache.yaml and refreshes targeted state; cache stays current.
+    assert rpc(backend, "backup_game_on_exit", GAME, APP_ID)["status"] == "backed_up"
+    first_record = len(backend.fake_processes())
+    assert rpc(backend, "is_game_cache_current", "42,43") is True
+    rpc(backend, "refresh_games", False, "42,43")
+    assert backend.fake_processes()[first_record:] == []
+
+    # External config.yaml edit still invalidates the cache and triggers a full scan.
+    config = backend.config_dir / "config.yaml"
+    modified = config.stat().st_mtime_ns + 1_000_000_000
+    os.utime(config, ns=(modified, modified))
+    assert rpc(backend, "is_game_cache_current", "42,43") is False
+    first_record = len(backend.fake_processes())
+    rpc(backend, "refresh_games", False, "42,43")
+    commands = [record["command_args"] for record in backend.fake_processes()[first_record:]]
+    assert any(command == ["backup", "--preview", "--force", "--api"] for command in commands), (
+        commands
+    )
+
+
 @pytest.mark.contract_updater
 def test_update_install_handoff_persistence_contract(backend: ContractHarness) -> None:
     candidate = {

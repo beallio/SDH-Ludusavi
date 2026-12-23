@@ -187,6 +187,13 @@ def run_ludusavi(argv: list[str], runner: str = "bundled") -> int:
         stdout, stderr, exit_code = _generated_response(key, config)
     else:
         stdout, stderr, exit_code = _apply_response(response, key, config)
+    if response.get("touch_cache") is True:
+        cache_file = Path(config) / "cache.yaml"
+        if not cache_file.exists():
+            cache_file.write_text("{}", encoding="utf-8")
+        else:
+            modified = cache_file.stat().st_mtime_ns + 1_000_000_000
+            os.utime(cache_file, ns=(modified, modified))
     sys.stdout.write(stdout)
     sys.stderr.write(stderr)
     return exit_code
