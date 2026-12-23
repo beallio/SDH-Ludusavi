@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -259,6 +261,22 @@ def test_workflows_trigger_and_overwrite_and_checksum_verification() -> None:
     assert "python3 scripts/version_guard.py check-base" in dev_content, (
         "dev release must refuse base version drift via version_guard.py"
     )
+
+
+def test_pull_request_package_matches_what_the_publisher_looks_for() -> None:
+    ci = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    publisher = Path(".github/workflows/publish-pr-build.yml").read_text(encoding="utf-8")
+    settings = dict(re.findall(r'^ +([A-Z_]+): "([^"]+)"', publisher, re.MULTILINE))
+
+    assert settings["PLUGIN_NAME"] == json.loads(Path("plugin.json").read_text())["name"]
+    assert settings["CI_WORKFLOW"] == "ci.yml"
+    assert f"name: {settings['ARTIFACT_NAME']}\n" in ci
+    assert f"pr-package/{settings['ASSET_PREFIX']}.zip\n" in ci
+    ci_name = re.search(r"^name: (.+)$", ci, re.MULTILINE)
+    assert ci_name and f'workflows: ["{ci_name[1]}"]' in publisher
+    # The publisher can write releases: it must use the default branch, never pull request code.
+    assert "ref: ${{ github.event.repository.default_branch }}" in publisher
+    assert "pull_request.head" not in publisher
 
 
 def test_release_workflow_publishes_authored_notes_with_generated_fallback() -> None:
