@@ -1615,8 +1615,8 @@ def test_game_start_check_uses_one_restore_preview(
         assert result["status"] == "conflict", result
     restore_previews = [command for command in commands if command[:2] == ["restore", "--preview"]]
     assert len(restore_previews) == 1, commands
-    used_backups = any(command[:1] == ["backups"] for command in commands)
-    assert used_backups == expects_backups_lookup, commands
+    used_backups = sum(command[:1] == ["backups"] for command in commands)
+    assert used_backups == (1 if expects_backups_lookup else 0), commands
     assert not any(
         command[:1] == ["restore"] and "--preview" not in command for command in commands
     ), "a start check ran a real restore"
@@ -1867,6 +1867,52 @@ def test_operations_logs_status_lock_and_local_update_state(backend: ContractHar
         success, result = first.result(timeout=10)
     assert success is True and result["status"] == "backed_up"
     assert rpc(backend, "get_operation_status")["is_running"] is False
+
+
+@pytest.mark.contract_operations
+def test_manual_and_exit_backups_preserve_cache_currency_until_external_change(
+    backend: ContractHarness,
+) -> None:
+    rpc(backend, "update_settings", {"kind": "auto_sync", "enabled": True})
+    backend.set_scenario(
+        {
+            "flatpak": {
+                "responses": {
+                    "backup": {"touch_cache": True},
+                }
+            }
+        }
+    )
+    rpc(backend, "refresh_games", True, "42,43")
+    assert rpc(backend, "is_game_cache_current", "42,43") is True
+
+    # Manual backup updates cache.yaml and runs a targeted refresh; neither the immediate
+    # app-id-less finalize refresh nor re-checking QAM currency should trigger a full scan.
+    assert rpc(backend, "force_backup", GAME)["status"] == "backed_up"
+    first_record = len(backend.fake_processes())
+    rpc(backend, "refresh_games", False)
+    assert rpc(backend, "is_game_cache_current", "42,43") is True
+    rpc(backend, "refresh_games", False, "42,43")
+    assert backend.fake_processes()[first_record:] == []
+
+    # Exit backup updates cache.yaml and refreshes targeted state; cache stays current.
+    assert rpc(backend, "backup_game_on_exit", GAME, APP_ID)["status"] == "backed_up"
+    first_record = len(backend.fake_processes())
+    assert rpc(backend, "is_game_cache_current", "42,43") is True
+    rpc(backend, "refresh_games", False, "42,43")
+    assert backend.fake_processes()[first_record:] == []
+
+    # External config.yaml edit still invalidates the cache and triggers a full scan.
+    config = backend.config_dir / "config.yaml"
+    modified = config.stat().st_mtime_ns + 1_000_000_000
+    os.utime(config, ns=(modified, modified))
+    assert rpc(backend, "is_game_cache_current", "42,43") is False
+    first_record = len(backend.fake_processes())
+    rpc(backend, "refresh_games", False, "42,43")
+    commands = [record["command_args"] for record in backend.fake_processes()[first_record:]]
+    assert any(command == ["backup", "--preview", "--force", "--api"] for command in commands), (
+        commands
+    )
 
 
 @pytest.mark.contract_updater
@@ -2741,13 +2787,9 @@ def test_unload_kills_restore_group_before_releasing_paused_child(
             cleanup.callback(server.release_watch_event.set)
 
 
-@pytest.mark.contract_operations
-@pytest.mark.contract_lifecycle
-@pytest.mark.real_ludusavi
-def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
+def _start_real_ludusavi_harness(
     monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
-) -> None:
+) -> tuple[ContractHarness, Path]:
     binary = os.environ.get("SDH_CONTRACT_LUDUSAVI_BIN")
     if not binary:
         message = "SDH_CONTRACT_LUDUSAVI_BIN is required for the real_ludusavi tier"
@@ -2766,6 +2808,17 @@ def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
     config_data["customGames"][0]["files"] = [str(save)]
     config.write_text(json.dumps(config_data), encoding="utf-8")
     harness.start()
+    return harness, save
+
+
+@pytest.mark.contract_operations
+@pytest.mark.contract_lifecycle
+@pytest.mark.real_ludusavi
+def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    harness, save = _start_real_ludusavi_harness(monkeypatch)
     try:
         versions = rpc(harness, "get_versions")
         assert versions.get("ludusavi") == "0.31.0", versions
@@ -2855,6 +2908,51 @@ def test_real_ludusavi_backup_restore_versions_and_newer_local_guard(
             )
             == restore_count
         )
+    finally:
+        harness.close()
+
+
+@pytest.mark.contract_operations
+@pytest.mark.contract_lifecycle
+@pytest.mark.real_ludusavi
+def test_real_ludusavi_missing_backup_history_file_reports_ludusavi_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, save = _start_real_ludusavi_harness(monkeypatch)
+    try:
+        save.write_bytes(b"contract save version A\x00\n")
+        assert rpc(harness, "force_backup", GAME)["status"] == "backed_up"
+        mapping_path = next(harness.backup_root.rglob("mapping.yaml"))
+        mapping_path.unlink()
+
+        save.write_bytes(b"contract save version B\x00\n")
+        backup_ok, backup_result = harness.call("force_backup", GAME)
+        assert backup_ok, backup_result
+        assert backup_result["status"] == "failed", backup_result
+        message = backup_result["message"]
+        assert "backup history file is missing" in message
+        assert str(mapping_path) in message
+        assert "exit code" not in message
+        assert save.read_bytes() == b"contract save version B\x00\n"
+        assert any(
+            b"contract save version A\x00\n" in path.read_bytes()
+            for path in harness.backup_root.rglob("*")
+            if path.is_file()
+        )
+
+        history = rpc(harness, "get_game_history")[GAME]
+        assert history["last_failure"]["status"] == "failed"
+        assert history["last_failure"]["message"] == message
+
+        rpc(harness, "update_settings", {"kind": "auto_sync", "enabled": True})
+        exit_result = rpc(harness, "backup_game_on_exit", GAME, APP_ID)
+        assert exit_result["status"] == "failed", exit_result
+        logged = [
+            entry["operation"]
+            for entry in rpc(harness, "get_recent_logs")
+            if entry["message"] == message and entry["game_name"] == GAME
+        ]
+        assert logged == ["force_backup", "backup_game_on_exit"]
     finally:
         harness.close()
 

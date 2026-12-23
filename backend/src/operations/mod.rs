@@ -2,9 +2,9 @@ mod client;
 mod migration;
 mod process;
 
-pub(crate) use client::LudusaviPaths;
 #[cfg(test)]
 use client::Runner;
+pub(crate) use client::{ConfigMarkerSnapshot, LudusaviPaths};
 use client::{LudusaviClient, find_flatpak, game_objects};
 pub(crate) use process::ProcessGroupCompletion;
 use process::ProcessManager;
@@ -317,6 +317,7 @@ impl LudusaviOperations {
                 .as_ref()
                 .ok()
                 .and_then(|value| game_objects(value).ok());
+            let mut prefetched_backups: Option<Value> = None;
             let recency = match preview_games {
                 Some(games) if games.is_empty() => "no_backup",
                 Some(games) if games.contains_key(name) => {
@@ -325,7 +326,9 @@ impl LudusaviOperations {
                 // Failed or unexpected preview: the two-step decision, reusing that same preview
                 // so a retry can neither change the answer nor add another timeout.
                 _ => {
-                    let backups = game_objects(&client.backups(Some(name))?)?;
+                    let backups_output = client.backups(Some(name))?;
+                    let backups = game_objects(&backups_output)?;
+                    prefetched_backups = Some(backups_output);
                     if backups
                         .get(name)
                         .and_then(|game| game.get("backups"))
@@ -343,7 +346,7 @@ impl LudusaviOperations {
             let metadata = if matches!(recency, "backup_newer" | "local_current") {
                 json!({})
             } else {
-                conflict_metadata(&client, name)
+                conflict_metadata(&client, name, prefetched_backups)
             };
             Ok(json!({"recency":recency, "metadata":metadata}))
         })
@@ -376,12 +379,23 @@ impl LudusaviOperations {
         })
     }
 
-    pub(crate) fn backup_on_exit(&self, name: &str) -> Result<Value, OperationError> {
-        self.run_operation("backup", Some(name), || self.client()?.backup(name, false))
+    pub(crate) fn backup_on_exit(
+        &self,
+        name: &str,
+    ) -> Result<(Value, Option<ConfigMarkerSnapshot>), OperationError> {
+        self.run_operation("backup", Some(name), || {
+            let pre_mutation_marker = self.current_marker_snapshot_if_registry_current();
+            let output = self.client()?.backup(name, false)?;
+            Ok((output, pre_mutation_marker))
+        })
     }
 
-    pub fn refresh_after_lifecycle(&self, name: &str) {
-        let _ = self.refresh_targeted(name);
+    pub(crate) fn refresh_after_lifecycle(
+        &self,
+        name: &str,
+        pre_mutation_marker: Option<ConfigMarkerSnapshot>,
+    ) {
+        let _ = self.refresh_targeted(name, pre_mutation_marker);
     }
 
     pub fn record_lifecycle_history(
@@ -563,18 +577,20 @@ impl LudusaviOperations {
             "manual_backup"
         };
         let command_result = self.run_operation(operation, Some(&game.name), || {
+            let pre_mutation_marker = self.current_marker_snapshot_if_registry_current();
             let client = self.client()?;
-            if restore {
+            let output = if restore {
                 if let Some(backup_id) = backup_id {
-                    client.restore_backup(&game.name, backup_id)
+                    client.restore_backup(&game.name, backup_id)?
                 } else {
-                    client.restore(&game.name, false)
+                    client.restore(&game.name, false)?
                 }
             } else {
-                client.backup(&game.name, false)
-            }
+                client.backup(&game.name, false)?
+            };
+            Ok((output, pre_mutation_marker))
         });
-        let result = match command_result {
+        let (result, pre_mutation_marker) = match command_result {
             Ok(result) => result,
             Err(OperationError::Locked(message)) => {
                 return Ok(
@@ -631,7 +647,7 @@ impl LudusaviOperations {
                 None,
             )?;
         }
-        let _ = self.refresh_targeted(&game.name);
+        let _ = self.refresh_targeted(&game.name, pre_mutation_marker);
         if same {
             let mut response = json!({"status":"skipped", "reason":"local_current", "game":game.name, "result":result});
             if let Some(backup_id) = backup_id {
@@ -835,13 +851,26 @@ impl LudusaviOperations {
                         .map(|id| (id.clone(), game.name.clone()))
                 })
                 .collect();
-            registry.installed_app_ids = installed_ids;
+            if let Some(installed_ids) = installed_ids {
+                registry.installed_app_ids = Some(installed_ids);
+            }
             registry.config_marker = marker;
         }
         self.save_cache()
     }
 
-    fn refresh_targeted(&self, name: &str) -> Result<(), String> {
+    fn current_marker_snapshot_if_registry_current(&self) -> Option<ConfigMarkerSnapshot> {
+        let snapshot = self.client().ok()?.config_marker_snapshot().ok()?;
+        let registry = lock(&self.registry);
+        (!registry.games.is_empty() && registry.config_marker == Some(snapshot.marker))
+            .then_some(snapshot)
+    }
+
+    fn refresh_targeted(
+        &self,
+        name: &str,
+        pre_mutation_marker: Option<ConfigMarkerSnapshot>,
+    ) -> Result<(), String> {
         let client = self.client()?;
         let (preview, backups) = thread::scope(|scope| {
             let preview = scope.spawn(|| client.backup_preview(Some(name)));
@@ -871,6 +900,7 @@ impl LudusaviOperations {
             }),
             error: game_error(&output),
         };
+        let after_snapshot = pre_mutation_marker.and_then(|_| client.config_marker_snapshot().ok());
         {
             let mut registry = lock(&self.registry);
             let old_id = registry
@@ -884,6 +914,17 @@ impl LudusaviOperations {
                 registry.ids.insert(id.clone(), found_name.clone());
             }
             registry.games.insert(found_name, game);
+            if let (Some(before), Some(after)) = (pre_mutation_marker, after_snapshot)
+                && !registry.games.is_empty()
+                && registry.config_marker == Some(before.marker)
+                && after.config_mtime == before.config_mtime
+                && after.manifest_mtime == before.manifest_mtime
+            {
+                registry.config_marker = Some(after.marker);
+                if registry.aliases_marker == Some(before.marker) {
+                    registry.aliases_marker = Some(after.marker);
+                }
+            }
         }
         self.save_cache()
     }
@@ -1018,11 +1059,28 @@ fn restore_recency(change: Option<&Value>) -> &'static str {
         RestorePreview::Ambiguous => "ambiguous",
     }
 }
-fn conflict_metadata(client: &LudusaviClient, game: &str) -> Value {
+fn conflict_metadata(
+    client: &LudusaviClient,
+    game: &str,
+    prefetched_backups: Option<Value>,
+) -> Value {
     let mut local_modified_at = None;
     let mut backup_modified_at: Option<String> = None;
     let mut backup_path: Option<String> = None;
-    if let Ok(output) = client.backups(Some(game))
+    let (backups_result, preview_result) = if let Some(output) = prefetched_backups {
+        (Ok(output), client.backup_preview(Some(game)))
+    } else {
+        let (backups, preview) = thread::scope(|scope| {
+            let backups = scope.spawn(|| client.backups(Some(game)));
+            let preview = scope.spawn(|| client.backup_preview(Some(game)));
+            (backups.join(), preview.join())
+        });
+        (
+            backups.unwrap_or_else(|_| Err("Ludusavi backups worker panicked".to_owned())),
+            preview.unwrap_or_else(|_| Err("Ludusavi preview worker panicked".to_owned())),
+        )
+    };
+    if let Ok(output) = backups_result
         && let Ok(games) = game_objects(&output)
         && let Some(data) = games.get(game)
     {
@@ -1045,7 +1103,7 @@ fn conflict_metadata(client: &LudusaviClient, game: &str) -> Value {
             }
         }
     }
-    if let Ok(output) = client.backup_preview(Some(game))
+    if let Ok(output) = preview_result
         && let Ok(games) = game_objects(&output)
         && let Some(files) = games
             .get(game)
@@ -1089,22 +1147,31 @@ fn conflict_metadata(client: &LudusaviClient, game: &str) -> Value {
     })
 }
 
+fn failed_game_items(game: &Value) -> impl Iterator<Item = &Value> {
+    ["files", "registry"]
+        .into_iter()
+        .filter_map(|collection| game.get(collection).and_then(Value::as_object))
+        .flat_map(|items| items.values())
+        .filter(|item| item.get("failed").and_then(Value::as_bool) == Some(true))
+}
+
 fn game_error(game: &Value) -> Option<String> {
-    for collection in ["files", "registry"] {
-        if let Some(items) = game.get(collection).and_then(Value::as_object) {
-            for item in items.values() {
-                if item.get("failed").and_then(Value::as_bool) == Some(true) {
-                    return Some(
-                        item.get("error")
-                            .filter(|error| json_truthy(error))
-                            .map(python_string)
-                            .unwrap_or_else(|| "Ludusavi reported a failed item".to_owned()),
-                    );
-                }
-            }
-        }
-    }
-    None
+    failed_game_items(game).next().map(|item| {
+        item.get("error")
+            .filter(|error| json_truthy(error))
+            .map(python_string)
+            .unwrap_or_else(|| "Ludusavi reported a failed item".to_owned())
+    })
+}
+
+fn ludusavi_error_message(output: &[u8]) -> Option<String> {
+    let output: Value = serde_json::from_slice(output).ok()?;
+    game_objects(&output).ok()?.values().find_map(|game| {
+        failed_game_items(game)
+            .filter_map(|item| item.pointer("/error/message").and_then(Value::as_str))
+            .find(|message| !message.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 fn json_truthy(value: &Value) -> bool {
@@ -1572,5 +1639,411 @@ mod tests {
     #[test]
     fn normalization_uses_full_unicode_case_folding() {
         assert_eq!(normalize_game_name("Straße"), "strasse");
+    }
+
+    fn setup_operations_with_script(
+        directory: &std::path::Path,
+        script_body: &str,
+    ) -> LudusaviOperations {
+        use std::os::unix::fs::PermissionsExt;
+        let cache_path = directory.join("cache.json");
+        let operations = LudusaviOperations::new(
+            cache_path.clone(),
+            Arc::new(StateLock::new(&cache_path).unwrap()),
+            &serde_json::Map::new(),
+            json!({}),
+            LudusaviPaths::new(directory, directory, None),
+        );
+        let fake = directory.join("fake-ludusavi");
+        std::fs::write(&fake, format!("#!/bin/sh\n{script_body}")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical = fake.canonicalize().unwrap();
+        *lock(&operations.client) = Some(Arc::new(LudusaviClient {
+            processes: Arc::clone(&operations.processes),
+            runner: super::Runner::Bundled {
+                exe: fake,
+                canonical,
+            },
+            native_config: operations.paths.native_config.clone(),
+            config_path: std::sync::Mutex::new(None),
+            version: std::sync::Mutex::new(None),
+            execution_failed: AtomicBool::new(false),
+        }));
+        operations
+    }
+
+    #[test]
+    fn conflict_metadata_queries_backups_and_preview_concurrently() {
+        let directory = tempfile::tempdir().unwrap();
+        let save_path = directory.path().join("save.dat");
+        std::fs::write(&save_path, b"save").unwrap();
+        let backups_ready = directory.path().join("backups.ready");
+        let preview_ready = directory.path().join("preview.ready");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+cmd="$*"
+case "$cmd" in
+  "restore --preview --force Hades --api")
+    echo '{{"games":{{"Hades":{{"change":"Different"}}}}}}'
+    ;;
+  "backups Hades --api")
+    : > "{backups_ready}"
+    i=0
+    while [ ! -f "{preview_ready}" ] && [ "$i" -lt 150 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    [ -f "{preview_ready}" ] || exit 1
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  "backup --preview --force Hades --api")
+    : > "{preview_ready}"
+    i=0
+    while [ ! -f "{backups_ready}" ] && [ "$i" -lt 150 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    [ -f "{backups_ready}" ] || exit 1
+    printf '{{"games":{{"Hades":{{"files":{{"%s":{{}}}}}}}}}}\n' '{save}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            backups_ready = backups_ready.display(),
+            preview_ready = preview_ready.display(),
+            save = save_path.display(),
+        );
+        let operations = setup_operations_with_script(directory.path(), &script);
+        let result = operations.start_recency("Hades").unwrap();
+        assert_eq!(result["recency"], "backup_differs");
+        assert_eq!(result["metadata"]["backupPath"], "/backups/Hades");
+        assert_eq!(
+            result["metadata"]["backupModifiedAt"],
+            "2026-10-01T00:00:00Z"
+        );
+        assert!(result["metadata"]["localModifiedAt"].is_string());
+    }
+
+    #[test]
+    fn conflict_metadata_preserves_partial_failure_tolerance() {
+        for (backups_ok, preview_ok) in [(false, true), (true, false), (false, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let save_path = directory.path().join("save.dat");
+            std::fs::write(&save_path, b"save").unwrap();
+            let backups_branch = if backups_ok {
+                r#"echo '{"games":{"Hades":{"backupPath":"/backups/Hades","backups":[{"name":"b1","when":"2026-10-01T00:00:00Z"}]}}}'"#
+                    .to_owned()
+            } else {
+                "exit 1".to_owned()
+            };
+            let preview_branch = if preview_ok {
+                format!(
+                    r#"printf '{{"games":{{"Hades":{{"files":{{"{}":{{}}}}}}}}}}\n' '{}'"#,
+                    save_path.display(),
+                    save_path.display()
+                )
+            } else {
+                "exit 1".to_owned()
+            };
+            let script = format!(
+                r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+case "$*" in
+  "restore --preview --force Hades --api")
+    echo '{{"games":{{"Hades":{{"change":"Different"}}}}}}'
+    ;;
+  "backups Hades --api")
+    {backups_branch}
+    ;;
+  "backup --preview --force Hades --api")
+    {preview_branch}
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+            );
+            let operations = setup_operations_with_script(directory.path(), &script);
+            let result = operations.start_recency("Hades").unwrap();
+            assert_eq!(result["recency"], "backup_differs");
+            assert_eq!(result["metadata"]["backupPath"].is_string(), backups_ok);
+            assert_eq!(
+                result["metadata"]["backupModifiedAt"].is_string(),
+                backups_ok
+            );
+            assert_eq!(
+                result["metadata"]["localModifiedAt"].is_string(),
+                preview_ok
+            );
+        }
+    }
+
+    #[test]
+    fn start_recency_fallback_reuses_backups_listing_without_requerying() {
+        let directory = tempfile::tempdir().unwrap();
+        let save_path = directory.path().join("save.dat");
+        std::fs::write(&save_path, b"save").unwrap();
+        let call_log = directory.path().join("calls.log");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  "restore --preview --force Hades --api")
+    exit 1
+    ;;
+  "backups Hades --api")
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  "backup --preview --force Hades --api")
+    printf '{{"games":{{"Hades":{{"files":{{"%s":{{}}}}}}}}}}\n' '{save}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            log = call_log.display(),
+            save = save_path.display(),
+        );
+        let operations = setup_operations_with_script(directory.path(), &script);
+        let result = operations.start_recency("Hades").unwrap();
+        assert_eq!(result["recency"], "ambiguous");
+        assert_eq!(result["metadata"]["backupPath"], "/backups/Hades");
+        assert_eq!(
+            result["metadata"]["backupModifiedAt"],
+            "2026-10-01T00:00:00Z"
+        );
+        assert!(result["metadata"]["localModifiedAt"].is_string());
+        let logged = std::fs::read_to_string(&call_log).unwrap();
+        let backups_calls = logged
+            .lines()
+            .filter(|line| *line == "backups Hades --api")
+            .count();
+        assert_eq!(backups_calls, 1, "expected 1 backups call, got:\n{logged}");
+    }
+
+    fn bump_mtime(path: &std::path::Path, delta_secs: u64) {
+        let current = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or_else(|_| std::time::SystemTime::now());
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(current + std::time::Duration::from_secs(delta_secs))
+            .unwrap();
+    }
+
+    fn setup_refresh_cache_fixture(
+        directory: &std::path::Path,
+        mutate_behavior: &str,
+    ) -> (LudusaviOperations, std::path::PathBuf, std::path::PathBuf) {
+        let config_dir = directory.join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_yaml = config_dir.join("config.yaml");
+        let cache_yaml = config_dir.join("cache.yaml");
+        let manifest_yaml = config_dir.join("manifest.yaml");
+        std::fs::write(&config_yaml, "backup: {}\n").unwrap();
+        std::fs::write(&cache_yaml, "{}\n").unwrap();
+        std::fs::write(&manifest_yaml, "{}\n").unwrap();
+        let call_log = directory.join("calls.log");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  "--version")
+    echo "ludusavi 0.31.0"
+    ;;
+  "config path")
+    echo "{config_yaml}"
+    ;;
+  "config show --api")
+    echo '{{"customGames":[]}}'
+    ;;
+  "backup --preview --force --api"|"backup --preview --force Hades --api")
+    echo '{{"games":{{"Hades":{{"steamId":"1145360","files":{{"/tmp/save.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    ;;
+  "backups --api"|"backups Hades --api")
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  "backup --force Hades --api")
+    {mutate_behavior}
+    echo '{{"games":{{"Hades":{{"change":"Different","files":{{"/tmp/save.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            log = call_log.display(),
+            config_yaml = config_yaml.display(),
+        );
+        let operations = setup_operations_with_script(directory, &script);
+        (operations, config_dir, call_log)
+    }
+
+    #[test]
+    fn refresh_games_trigger_matrix_preserves_installed_app_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let (operations, config_dir, call_log) = setup_refresh_cache_fixture(directory.path(), "");
+
+        assert!(!operations.is_game_cache_current(Some("42,43")));
+        let first = operations.refresh_games(false, Some("42,43"));
+        assert_eq!(first["dependency_error"], json!(null));
+        assert!(operations.is_game_cache_current(Some("42,43")));
+        assert!(operations.is_game_cache_current(Some("43,42")));
+        assert!(!operations.is_game_cache_current(Some("42")));
+
+        // Omitting app_ids in refresh_games(false, None) or refresh_games(true, None) must not
+        // clobber the stored installed_app_ids.
+        let calls_before = std::fs::read_to_string(&call_log).unwrap().lines().count();
+        operations.refresh_games(false, None);
+        let calls_after = std::fs::read_to_string(&call_log).unwrap().lines().count();
+        assert_eq!(calls_after, calls_before);
+        assert!(operations.is_game_cache_current(Some("42,43")));
+
+        operations.refresh_games(true, None);
+        assert!(operations.is_game_cache_current(Some("42,43")));
+
+        // External config, manifest, or cache changes invalidate currency and trigger a scan.
+        for file in ["config.yaml", "manifest.yaml", "cache.yaml"] {
+            bump_mtime(&config_dir.join(file), 2);
+            assert!(
+                !operations.is_game_cache_current(Some("42,43")),
+                "{file} change must invalidate cache"
+            );
+            let before = std::fs::read_to_string(&call_log).unwrap();
+            operations.refresh_games(false, Some("42,43"));
+            let after = std::fs::read_to_string(&call_log).unwrap();
+            assert!(
+                after.len() > before.len(),
+                "{file} change must trigger a full scan"
+            );
+            assert!(operations.is_game_cache_current(Some("42,43")));
+        }
+    }
+
+    #[test]
+    fn targeted_refresh_advances_marker_only_when_safe() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_yaml = directory.path().join("cfg/cache.yaml");
+        let touch_cache = format!(
+            "touch -d '+2 seconds' \"{}\" 2>/dev/null || : > \"{}\"",
+            cache_yaml.display(),
+            cache_yaml.display()
+        );
+        let (operations, config_dir, call_log) =
+            setup_refresh_cache_fixture(directory.path(), &touch_cache);
+
+        operations.refresh_games(true, Some("42,43"));
+        assert!(operations.is_game_cache_current(Some("42,43")));
+
+        // Ensure cache.yaml mtime deterministically advances even on coarse filesystems.
+        let result = operations.force_backup("Hades").unwrap();
+        assert_eq!(result["status"], "backed_up");
+        assert!(
+            operations.is_game_cache_current(Some("42,43")),
+            "plugin-owned backup + targeted refresh should keep cache current"
+        );
+
+        let before = std::fs::read_to_string(&call_log).unwrap();
+        operations.refresh_games(false, None);
+        operations.refresh_games(false, Some("42,43"));
+        let after = std::fs::read_to_string(&call_log).unwrap();
+        assert_eq!(
+            after.lines().count(),
+            before.lines().count(),
+            "post-backup refreshes should not rescan:\n{}",
+            &after[before.len()..]
+        );
+
+        // Negative cases: external config.yaml or manifest.yaml edit during backup must stay stale.
+        for file in ["config.yaml", "manifest.yaml"] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("cfg").join(file);
+            let mutate = format!(
+                "touch -d '+2 seconds' \"{}\" 2>/dev/null || : > \"{}\"",
+                target.display(),
+                target.display()
+            );
+            let (ops, _, _) = setup_refresh_cache_fixture(dir.path(), &mutate);
+            ops.refresh_games(true, Some("42,43"));
+            assert!(ops.is_game_cache_current(Some("42,43")));
+            ops.force_backup("Hades").unwrap();
+            assert!(
+                !ops.is_game_cache_current(Some("42,43")),
+                "{file} change during backup must keep cache stale"
+            );
+        }
+
+        // Negative case: registry was already stale before backup.
+        bump_mtime(&config_dir.join("cache.yaml"), 2);
+        assert!(!operations.is_game_cache_current(Some("42,43")));
+        operations.force_backup("Hades").unwrap();
+        assert!(
+            !operations.is_game_cache_current(Some("42,43")),
+            "already-stale cache must not be marked current by targeted refresh"
+        );
+
+        // Lifecycle exit path advances marker when current before backup.
+        operations.refresh_games(true, Some("42,43"));
+        let (_, marker) = operations.backup_on_exit("Hades").unwrap();
+        operations.refresh_after_lifecycle("Hades", marker);
+        assert!(operations.is_game_cache_current(Some("42,43")));
+
+        // Negative case: failed targeted refresh must leave marker stale.
+        let fail_dir = tempfile::tempdir().unwrap();
+        let fail_cfg = fail_dir.path().join("cfg");
+        std::fs::create_dir_all(&fail_cfg).unwrap();
+        let fail_config = fail_cfg.join("config.yaml");
+        let fail_cache = fail_cfg.join("cache.yaml");
+        std::fs::write(&fail_config, "backup: {}\n").unwrap();
+        std::fs::write(&fail_cache, "{}\n").unwrap();
+        let fail_flag = fail_dir.path().join("fail_targeted");
+        let fail_script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+case "$*" in
+  "--version") echo "ludusavi 0.31.0" ;;
+  "config path") echo "{fail_config}" ;;
+  "config show --api") echo '{{"customGames":[]}}' ;;
+  "backup --preview --force --api")
+    echo '{{"games":{{"Hades":{{"steamId":"1145360","files":{{"/tmp/save.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    ;;
+  "backup --preview --force Hades --api")
+    [ -f "{fail_flag}" ] && exit 1
+    echo '{{"games":{{"Hades":{{"steamId":"1145360","files":{{"/tmp/save.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    ;;
+  "backups --api"|"backups Hades --api")
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  "backup --force Hades --api")
+    : > "{fail_flag}"
+    touch -d '+2 seconds' "{fail_cache}" 2>/dev/null || : > "{fail_cache}"
+    echo '{{"games":{{"Hades":{{"change":"Different","files":{{"/tmp/save.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            fail_config = fail_config.display(),
+            fail_flag = fail_flag.display(),
+            fail_cache = fail_cache.display(),
+        );
+        let fail_ops = setup_operations_with_script(fail_dir.path(), &fail_script);
+        fail_ops.refresh_games(true, Some("42,43"));
+        assert!(fail_ops.is_game_cache_current(Some("42,43")));
+        fail_ops.force_backup("Hades").unwrap();
+        assert!(
+            !fail_ops.is_game_cache_current(Some("42,43")),
+            "failed targeted refresh must leave cache stale"
+        );
     }
 }

@@ -8,11 +8,11 @@ and the Decky fork that can start native plugins directly. Existing settings and
 backup history stay in place when you update; your Ludusavi backups are not moved.
 This version has not yet been tested as an installed plugin on a real Deck.
 
-![SDH-Ludusavi in Gaming Mode](assets/demo.webp?cacheBuster=27)
+![SDH-Ludusavi in Gaming Mode](assets/demo.webp?cacheBuster=28)
 
 You can see the latest save result on supported non-Steam game pages without opening the Decky menu. After automatic work when you quit a game, that game's page shows the full save message, such as local backup, upload, or upload-warning progress. Readable messages stay in the normal row even when a transparent footer area overlaps it. If a theme or the footer actually covers the message, a Steam-style fallback shows it on that same page. If you leave the page, the post-game message hides but the work continues. Returning shows the latest active state or retained result. Steam Cloud pages keep their usual Steam Cloud status.
 
-![Ludusavi showing Game save up to date on the X-Men Origins: Wolverine game page](assets/native-status-row.webp?cacheBuster=26)
+![Ludusavi showing Game save up to date on the X-Men Origins: Wolverine game page](assets/native-status-row.webp?cacheBuster=27)
 
 ## Before you install
 
@@ -115,6 +115,8 @@ If an update from the plugin does not work, use the [desktop installer](#option-
 If the plugin does not start after installing the 0.5.0 ZIP, restart Decky or Steam,
 then check **View Logs** and report the loader version and any startup error. Do not
 delete your Ludusavi backup folder to troubleshoot the plugin.
+
+If a game's backup history file (`mapping.yaml`, in that game's folder inside the backup folder) is missing or damaged, Ludusavi stops backing up that game so that it does not overwrite the backups you already have. The message in **View Logs** names the file. Restore that file if you have a copy, or move that game's folder out of the backup folder to a safe place and choose **Force Backup** to start again. Do not delete the file or your backup folder.
 
 ## License
 

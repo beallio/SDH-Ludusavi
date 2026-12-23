@@ -14,8 +14,10 @@ const FREEZER_POLL: Duration = Duration::from_millis(20);
 const SIGSTOP_TIMEOUT: Duration = Duration::from_millis(100);
 const SIGSTOP_POLL: Duration = Duration::from_micros(500);
 const MAX_PID: i32 = 2_147_483_647;
-const MAX_REASON_LENGTH: usize = 180;
+// Fits a full cgroup path in a rejection reason so logs show where the launch PID was.
+const MAX_REASON_LENGTH: usize = 400;
 const STEAM_LAUNCHER_UNIT: &str = "steam-launcher.service";
+const SCOPE_NOT_READY: &str = "Exact Steam app scope is not ready";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SteamAppScope {
@@ -103,8 +105,16 @@ impl SystemdScopeController {
         }
         let content = fs::read_to_string(proc_dir.join("cgroup"))
             .map_err(|_| "Unable to read launch PID cgroup membership".to_owned())?;
-        let path = unified_cgroup_path(&content)?;
-        let parts = validate_scope_parts(&path, self.uid)?;
+        // Name what was read here: the bootstrap guard resumes the PID before the caller can look.
+        let path = unified_cgroup_path(&content)
+            .map_err(|reason| format!("{reason}: {:?}", content.trim()))?;
+        let parts = validate_scope_parts(&path, self.uid).map_err(|reason| {
+            if reason == SCOPE_NOT_READY {
+                reason
+            } else {
+                format!("{reason}: {path}")
+            }
+        })?;
         let scope_dir = self
             .resolved_scope_dir(&parts)
             .map_err(|_| "Steam app scope is unavailable".to_owned())?;
@@ -538,7 +548,7 @@ impl LaunchScopeAcquirer {
             panic!("fixture acquisition unwind after SIGSTOP");
         }
         let result: Result<(), String> = match self.controller.discover(pid) {
-            Err(message) if message == "Exact Steam app scope is not ready" => {
+            Err(message) if message == SCOPE_NOT_READY => {
                 let state = wait_until_stopped(&self.proc_root, pid, SIGSTOP_TIMEOUT, SIGSTOP_POLL);
                 if state != Some('T') {
                     Err(format!(
@@ -764,7 +774,7 @@ fn validate_scope_parts(path: &str, uid: u32) -> Result<Vec<String>, String> {
     if path == format!("/{}", prefix.join("/"))
         || path == format!("/{}/{}", prefix.join("/"), STEAM_LAUNCHER_UNIT)
     {
-        return Err("Exact Steam app scope is not ready".to_owned());
+        return Err(SCOPE_NOT_READY.to_owned());
     }
     if parts.len() != 5
         || parts[..4] != prefix
@@ -1105,5 +1115,27 @@ fi
             resumed_after_unwind,
             "bootstrap PID remained stopped after acquisition unwound"
         );
+    }
+
+    #[test]
+    fn rejected_cgroup_reason_keeps_the_full_path_read_from_proc() {
+        let temporary = tempdir_in("/var/tmp/sdh_ludusavi").unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let proc_dir = temporary.path().join("4242");
+        fs::create_dir(&proc_dir).unwrap();
+        // gamescope-session-plus template instances live in a per-template slice (Armada, Bazzite).
+        let path = format!(
+            "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-gamescope\\x2dsession\\x2dplus.slice/gamescope-session-plus@steam.service"
+        );
+        fs::write(proc_dir.join("cgroup"), format!("0::{path}\n")).unwrap();
+        let controller =
+            SystemdScopeController::new(temporary.path(), temporary.path().join("cgroup"), uid);
+        let reason = controller.discover(4242).unwrap_err();
+        assert!(reason.contains(&path), "{reason}");
+        assert_eq!(super::bounded_reason(&reason), reason);
+
+        fs::write(proc_dir.join("cgroup"), "1:name=systemd:/legacy\n").unwrap();
+        let reason = controller.discover(4242).unwrap_err();
+        assert!(reason.contains("1:name=systemd:/legacy"), "{reason}");
     }
 }

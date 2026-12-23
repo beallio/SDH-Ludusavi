@@ -199,7 +199,8 @@ impl BackendService {
             return unloading_reply(method);
         };
         let service = Arc::clone(self);
-        match tokio::task::spawn_blocking(move || {
+        let game_name = args.first().and_then(Value::as_str).map(str::to_owned);
+        let reply = match tokio::task::spawn_blocking(move || {
             let _call = call;
             service.invoke(method, &args)
         })
@@ -208,7 +209,21 @@ impl BackendService {
             Ok(Ok(result)) => result,
             Ok(Err(message)) => failed_dispatch_reply(method, message),
             Err(error) => failed_dispatch_reply(method, format!("{method} failed: {error}")),
+        };
+        // The UI shortens these messages, so View Logs must keep the full text.
+        if matches!(
+            method,
+            "force_backup"
+                | "force_restore"
+                | "restore_backup_version"
+                | "backup_game_on_exit"
+                | "restore_game_on_start"
+        ) && reply["status"] == "failed"
+            && let Some(message) = reply["message"].as_str()
+        {
+            self.log("error", message, Some(method), game_name.as_deref());
         }
+        reply
     }
 
     pub async fn shutdown(&self) -> bool {
@@ -468,7 +483,17 @@ impl BackendService {
                     .as_i64()
                     .and_then(|pid| i32::try_from(pid).ok())
                     .ok_or_else(|| "PID must be an integer".to_owned())?;
-                Ok(self.watchdog.pause(pid))
+                let result = self.watchdog.pause(pid);
+                if result["status"] == "failed" {
+                    let reason = result["message"].as_str().unwrap_or_default();
+                    self.log(
+                        "warning",
+                        &format!("Launch gate unavailable for PID {pid}: {reason}"),
+                        Some("launch_gate"),
+                        None,
+                    );
+                }
+                Ok(result)
             }
             "renew_game_process_pause" => {
                 expect_args(method, args, 2)?;
@@ -988,7 +1013,7 @@ impl BackendService {
             return self.skip_lifecycle("exit", game_name, "game_error");
         }
         match self.operations.backup_on_exit(game_name) {
-            Ok(result) => {
+            Ok((result, pre_mutation_marker)) => {
                 self.record_lifecycle_history(
                     game_name,
                     "backup",
@@ -997,7 +1022,8 @@ impl BackendService {
                     None,
                     None,
                 );
-                self.operations.refresh_after_lifecycle(game_name);
+                self.operations
+                    .refresh_after_lifecycle(game_name, pre_mutation_marker);
                 self.log(
                     "info",
                     &format!("Backed up {game_name} after exit"),
@@ -1949,6 +1975,25 @@ esac
         let unreadable_cache = fs::read(&service.cache_path).unwrap();
         assert!(service.set_shortcut_id(456).is_err());
         assert_eq!(fs::read(&service.cache_path).unwrap(), unreadable_cache);
+    }
+
+    #[tokio::test]
+    async fn failed_launch_gate_reason_reaches_view_logs() {
+        let (_directory, service) = test_service();
+        let result = service.dispatch("pause_game_process", vec![json!(1)]).await;
+        assert_eq!(result["status"], "failed");
+        let Value::Array(logs) = service.get_recent_logs() else {
+            panic!("recent logs must be an array");
+        };
+        let entry = logs
+            .iter()
+            .find(|entry| entry["operation"] == "launch_gate")
+            .expect("gate failure must be in the in-app log");
+        assert_eq!(entry["level"], "warning");
+        assert_eq!(
+            entry["message"],
+            "Launch gate unavailable for PID 1: PID is outside the safe process range"
+        );
     }
 
     #[tokio::test]

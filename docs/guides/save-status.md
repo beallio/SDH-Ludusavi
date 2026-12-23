@@ -17,7 +17,7 @@ By default, the Ludusavi row uses the same layout as Steam's Cloud row. Its save
 | **Disabled** | Automatic Sync is off globally or for this game. | Check **Automatic Sync** and **Sync This Game** in the Decky menu if you want automatic checks and backups. |
 | **Not tracked** | Ludusavi does not recognize this game. | Check the game in Ludusavi, then choose **Refresh Games** in the plugin. |
 | **Unknown** | There is not enough recent information to say what happened. | Check the game in the Decky menu or refresh the game list. |
-| **Unable to sync** | A local save operation or a check of Syncthing had a problem. | Read the extra text below the status. A remote warning does not necessarily mean the local backup failed. Open **View Logs** in the plugin if you need help. |
+| **Unable to sync** | A local save operation or a check of Syncthing had a problem. | Read the extra text below the status. A remote warning does not necessarily mean the local backup failed. Open **View Logs** in the plugin if you need help. Ludusavi's reason, such as a missing backup history file, appears in **View Logs**; see [Updates and help](../../README.md#updates-and-help). |
 
 The row can include more detail about the **local result** and a **remote observation**. A local backup is a copy on this Deck. A remote observation is what the plugin saw Syncthing do with the backup folder. It cannot confirm that an offline device has received anything. After a plugin reload, an earlier remote result may be unverified until there is a new observation.
 

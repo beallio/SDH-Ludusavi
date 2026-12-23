@@ -1,9 +1,55 @@
 use super::*;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+struct PidFd(OwnedFd);
+
+impl PidFd {
+    fn open(pid: i32) -> Option<Self> {
+        if pid <= 1 {
+            return None;
+        }
+        let raw =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        if raw >= 0 {
+            Some(Self(unsafe { OwnedFd::from_raw_fd(raw as RawFd) }))
+        } else {
+            None
+        }
+    }
+
+    fn wait_readable(&self, max_wait: Duration) {
+        if max_wait.is_zero() {
+            return;
+        }
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline - now;
+            let timeout_ms =
+                i32::try_from(remaining.as_millis().clamp(1, i32::MAX as u128)).unwrap_or(i32::MAX);
+            let mut pfd = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
 pub(crate) struct ProcessGroupCompletion {
     pid: Option<i32>,
     confirmed: bool,
     groups: Option<Arc<Mutex<BTreeSet<i32>>>>,
     child: Option<Child>,
+    pidfd: Option<PidFd>,
     readers: ProcessReaders,
 }
 
@@ -14,6 +60,7 @@ impl ProcessGroupCompletion {
             confirmed: true,
             groups: None,
             child: None,
+            pidfd: None,
             readers: (None, None),
         }
     }
@@ -25,6 +72,7 @@ impl ProcessGroupCompletion {
             confirmed: false,
             groups: None,
             child: None,
+            pidfd: None,
             readers: (None, None),
         }
     }
@@ -34,6 +82,15 @@ impl ProcessGroupCompletion {
         self.confirmed = false;
         self.groups = Some(groups);
         self.child = Some(child);
+        self.pidfd = PidFd::open(pid);
+    }
+
+    fn pidfd(&self) -> Option<&PidFd> {
+        self.pidfd.as_ref()
+    }
+
+    fn close_pidfd(&mut self) {
+        self.pidfd = None;
     }
 
     fn child_mut(&mut self) -> &mut Child {
@@ -59,6 +116,7 @@ impl ProcessGroupCompletion {
     }
 
     fn confirm_exit(&mut self) {
+        self.close_pidfd();
         if let (Some(pid), Some(groups)) = (self.pid, &self.groups) {
             lock(groups).remove(&pid);
         }
@@ -69,14 +127,26 @@ impl ProcessGroupCompletion {
         if !self.confirmed
             && let Some(pid) = self.pid
         {
+            let mut leader_reaped = false;
             while group_exists(pid) {
                 if cancellation.is_some_and(|token| token.load(Ordering::Acquire)) {
                     let _ = signal_group(pid, libc::SIGKILL);
                 }
-                if let Some(child) = self.child.as_mut() {
-                    let _ = child.try_wait();
+                if !leader_reaped
+                    && let Some(child) = self.child.as_mut()
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    leader_reaped = true;
+                    self.close_pidfd();
                 }
-                thread::sleep(Duration::from_millis(10));
+                if !group_exists(pid) {
+                    break;
+                }
+                if !leader_reaped && let Some(pidfd) = self.pidfd.as_ref() {
+                    pidfd.wait_readable(Duration::from_millis(10));
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         }
         self.reap_child();
@@ -92,6 +162,7 @@ impl ProcessGroupCompletion {
     }
 
     fn reap_child(&mut self) {
+        self.close_pidfd();
         if let Some(child) = self.child.as_mut() {
             if child.try_wait().ok().flatten().is_none() {
                 let _ = child.kill();
@@ -237,24 +308,37 @@ impl ProcessManager {
                 outcome = Some("cancelled".to_owned());
                 break;
             }
-            match completion.child_mut().try_wait() {
-                Ok(Some(child_status)) => {
-                    status = Some(child_status);
-                    if !group_exists(pid) {
+            if status.is_none() {
+                match completion.child_mut().try_wait() {
+                    Ok(Some(child_status)) => {
+                        status = Some(child_status);
+                        completion.close_pidfd();
+                        if !group_exists(pid) {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        outcome = Some(format!("Could not wait for Ludusavi: {error}"));
                         break;
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    outcome = Some(format!("Could not wait for Ludusavi: {error}"));
-                    break;
-                }
+            } else if !group_exists(pid) {
+                break;
             }
-            if started.elapsed() >= timeout {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
                 outcome = Some(format!("timeout:{timeout:?}"));
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            let slice = Duration::from_millis(10).min(timeout - elapsed);
+            if status.is_none()
+                && let Some(pidfd) = completion.pidfd()
+            {
+                pidfd.wait_readable(slice);
+            } else {
+                thread::sleep(slice);
+            }
         }
         let group_exited = if outcome.is_some() || group_exists(pid) {
             terminate_group(pid, completion.child_mut())
@@ -299,11 +383,13 @@ impl ProcessManager {
             }
         } else if let Some(status) = status {
             if !status.success() {
-                Err(format!(
-                    "Ludusavi command failed with exit code {}: {}",
-                    status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&stderr).trim()
-                ))
+                Err(ludusavi_error_message(&stdout).unwrap_or_else(|| {
+                    format!(
+                        "Ludusavi command failed with exit code {}: {}",
+                        status.code().unwrap_or(-1),
+                        String::from_utf8_lossy(&stderr).trim()
+                    )
+                }))
             } else if text {
                 Ok(String::from_utf8_lossy(&stdout).into_owned())
             } else {
@@ -453,6 +539,240 @@ mod tests {
             "writer descendant was terminated before finishing"
         );
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "child-finished");
+        assert!(processes.groups_exited());
+    }
+    fn run_script(script: &str, argument: &str) -> Result<String, String> {
+        let args = ["-c".into(), script.into(), "sh".into(), argument.into()];
+        ProcessManager::default().run_at(Path::new("/bin/sh"), &args, Duration::from_secs(2), true)
+    }
+    #[test]
+    fn failed_command_reports_ludusavi_item_error_message() {
+        let json = r#"{"errors":{"someGamesFailed":true},"overall":{},"games":{"Brotato":{"decision":"Processed","change":"New","files":{"/path/save":{"failed":true,"error":{"message":"Error: This game's backup history file is missing"}}},"registry":{}}}}"#;
+        let error = run_script(
+            "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+            json,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Error: This game's backup history file is missing");
+    }
+    #[test]
+    fn failed_command_without_usable_item_message_keeps_stderr_error() {
+        let expected = "Ludusavi command failed with exit code 1: stderr text";
+        let cases = [
+            "not json",
+            r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":false}}}}}"#,
+            r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":true}}}}}"#,
+            r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":true,"error":{"message":""}}}}}}"#,
+        ];
+        for json in cases {
+            let error = run_script(
+                "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+                json,
+            )
+            .unwrap_err();
+            assert_eq!(error, expected, "{json}");
+        }
+    }
+    #[test]
+    fn failed_command_reports_ludusavi_registry_item_error_message() {
+        let json = r#"{"games":{"Brotato":{"files":{},"registry":{"HKEY_CURRENT_USER\\Software\\Game":{"failed":true,"error":{"message":"Registry save denied"}}}}}}"#;
+        let error = run_script(
+            "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+            json,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Registry save denied");
+    }
+    #[test]
+    fn failed_command_skips_failed_items_without_usable_message() {
+        for json in [
+            r#"{"games":{"First":{"files":{"/a":{"failed":true,"error":{"message":""}}}},"Second":{"files":{"/b":{"failed":true,"error":{"message":"Save denied"}}}}}}"#,
+            r#"{"games":{"Game":{"files":{"/a":{"failed":true},"/b":{"failed":true,"error":{"message":"Save denied"}}}}}}"#,
+        ] {
+            let error = run_script(
+                "printf '%s\\n' \"$1\"; printf 'stderr text\\n' >&2; exit 1",
+                json,
+            )
+            .unwrap_err();
+            assert_eq!(error, "Save denied", "{json}");
+        }
+    }
+    #[test]
+    fn successful_command_returns_stdout_even_with_failed_item() {
+        let json = r#"{"games":{"Brotato":{"files":{"/path/save":{"failed":true,"error":{"message":"Ignored"}}}}}}"#;
+        let output = run_script("printf '%s\\n' \"$1\"", json).unwrap();
+        assert_eq!(output, format!("{json}\n"));
+    }
+
+    #[test]
+    fn prompt_exit_wakeup_beats_ten_millisecond_polling() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+        let probe_available =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, 1 as libc::pid_t, 0 as libc::c_uint) };
+        if probe_available >= 0 {
+            unsafe { libc::close(probe_available as RawFd) };
+        } else if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+            return;
+        }
+
+        let processes = ProcessManager::default();
+        let args = ["-c".into(), "sleep 0.002".into()];
+        let mut gaps = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let observer = Arc::new(Mutex::new(None::<thread::JoinHandle<Option<Instant>>>));
+            let observer_hook = Arc::clone(&observer);
+            *lock(&processes.after_track_hook) = Some(Box::new(move |pid| {
+                let raw = unsafe {
+                    libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint)
+                };
+                if raw >= 0 {
+                    let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+                    let handle = thread::spawn(move || {
+                        let mut pfd = libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        loop {
+                            let rc = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+                            if rc < 0
+                                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                            {
+                                continue;
+                            }
+                            return (rc > 0).then(Instant::now);
+                        }
+                    });
+                    *lock(&observer_hook) = Some(handle);
+                }
+            }));
+            processes
+                .run_at(Path::new("/bin/sh"), &args, Duration::from_secs(2), true)
+                .unwrap();
+            let returned_at = Instant::now();
+            let exit_ready_at = lock(&observer)
+                .take()
+                .and_then(|handle| handle.join().ok().flatten())
+                .expect("test pidfd observer recorded exit");
+            gaps.push(returned_at.saturating_duration_since(exit_ready_at));
+        }
+        let total_ns: u128 = gaps.iter().map(Duration::as_nanos).sum();
+        let mean = Duration::from_nanos((total_ns / gaps.len() as u128) as u64);
+        let max = gaps.iter().copied().max().unwrap_or_default();
+        eprintln!(
+            "pidfd wakeup gap over {} runs: mean={:.3}ms max={:.3}ms",
+            gaps.len(),
+            mean.as_secs_f64() * 1000.0,
+            max.as_secs_f64() * 1000.0
+        );
+        assert!(
+            mean < Duration::from_millis(2),
+            "expected mean wakeup gap < 2ms, got {mean:?} (max {max:?})"
+        );
+    }
+
+    #[test]
+    fn descendant_wait_does_not_busy_spin_after_leader_exit() {
+        fn thread_cpu_time() -> Duration {
+            let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
+                0
+            );
+            let secs = u64::try_from(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec).unwrap_or(0);
+            let usecs = u32::try_from(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec).unwrap_or(0);
+            Duration::from_secs(secs) + Duration::from_micros(u64::from(usecs))
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("writer-finished");
+        let args = [
+            "-c".into(),
+            "printf '{}\\n'; (sleep 0.12; printf done > \"$1\") &".into(),
+            "sh".into(),
+            marker.as_os_str().to_owned(),
+        ];
+        let processes = ProcessManager::default();
+        let cpu_before = thread_cpu_time();
+        let output = processes
+            .run_at(Path::new("/bin/sh"), &args, Duration::from_secs(2), true)
+            .unwrap();
+        let cpu_used = thread_cpu_time().saturating_sub(cpu_before);
+        assert_eq!(output, "{}\n");
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "done");
+        assert!(
+            cpu_used < Duration::from_millis(40),
+            "waiting for descendant consumed too much thread CPU: {cpu_used:?}"
+        );
+    }
+
+    #[test]
+    fn process_wait_closes_pidfd_on_all_exit_paths() {
+        let processes = ProcessManager::default();
+        let mut completion = super::ProcessGroupCompletion::confirmed();
+        processes
+            .run_at_cancellable(
+                Path::new("/bin/true"),
+                &[],
+                Duration::from_secs(1),
+                true,
+                None,
+                &mut completion,
+            )
+            .unwrap();
+        assert!(completion.pidfd().is_none());
+
+        let mut completion = super::ProcessGroupCompletion::confirmed();
+        assert!(
+            processes
+                .run_at_cancellable(
+                    Path::new("/bin/false"),
+                    &[],
+                    Duration::from_secs(1),
+                    true,
+                    None,
+                    &mut completion,
+                )
+                .is_err()
+        );
+        assert!(completion.pidfd().is_none());
+
+        let mut completion = super::ProcessGroupCompletion::confirmed();
+        let timeout_err = processes
+            .run_at_cancellable(
+                Path::new("/bin/sh"),
+                &["-c".into(), "sleep 5".into()],
+                Duration::from_millis(30),
+                true,
+                None,
+                &mut completion,
+            )
+            .unwrap_err();
+        assert!(timeout_err.contains("timeout"), "{timeout_err}");
+        assert!(completion.pidfd().is_none());
+
+        let cancel = AtomicBool::new(false);
+        *lock(&processes.after_track_hook) = Some(Box::new({
+            let cancel = &cancel as *const AtomicBool as usize;
+            move |_pid| {
+                // SAFETY: `cancel` lives on this stack frame until after `run_at_cancellable` returns.
+                unsafe { &*(cancel as *const AtomicBool) }.store(true, Ordering::Release);
+            }
+        }));
+        let mut completion = super::ProcessGroupCompletion::confirmed();
+        let cancel_err = processes
+            .run_at_cancellable(
+                Path::new("/bin/sh"),
+                &["-c".into(), "sleep 5".into()],
+                Duration::from_secs(2),
+                true,
+                Some(&cancel),
+                &mut completion,
+            )
+            .unwrap_err();
+        assert_eq!(cancel_err, "Ludusavi operation cancelled");
+        assert!(completion.pidfd().is_none());
         assert!(processes.groups_exited());
     }
 }
