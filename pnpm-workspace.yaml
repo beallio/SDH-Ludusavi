@@ -44,3 +44,6 @@ overrides:
   nanoid@<3.3.18: 3.3.18
   # GHSA-68fv-2mgg-jv7q: indexed source-map section offsets can exhaust resources.
   source-map-js@<1.2.2: 1.2.2
+  # GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr and four moderate advisories:
+  # nested documents exhaust resources. Only the linkedom test dependency uses it.
+  domutils@<4.1.0: 4.1.2
