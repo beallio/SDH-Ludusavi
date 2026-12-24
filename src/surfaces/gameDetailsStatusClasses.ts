@@ -1,4 +1,4 @@
-import { appDetailsClasses, appDetailsHeaderClasses, basicAppDetailsSectionStylerClasses, playSectionClasses } from "@decky/ui";
+import { basicAppDetailsSectionStylerClasses, playSectionClasses } from "@decky/ui";
 
 export type NativeGameDetailsStatusClasses = Readonly<{
   row: string;
@@ -8,7 +8,6 @@ export type NativeGameDetailsStatusClasses = Readonly<{
   problem: string;
   syncing: string;
   activeValue: string;
-  appDetailsInnerContainer: string | null;
   playSection: string;
 }>;
 
@@ -20,9 +19,7 @@ export type TranslatedGameDetailsStatusClasses = Partial<Record<
   | "problem"
   | "syncing"
   | "activeValue"
-  | "appDetailsInnerContainer"
-  | "playSection"
-  | "headerBackgroundImage",
+  | "playSection",
   string
 >>;
 
@@ -116,9 +113,7 @@ export function setTranslatedGameDetailsStatusClasses(
     "problem",
     "syncing",
     "activeValue",
-    "appDetailsInnerContainer",
     "playSection",
-    "headerBackgroundImage",
   ] as const) {
     const candidate = validClass(classes[key]);
     if (candidate) next[key] = candidate;
@@ -135,16 +130,8 @@ export function ensureStatusRowFallbackStyles(doc: Document | null | undefined):
   doc.head.appendChild(style);
 }
 
-export function getNativeHeaderBackgroundClass(): string | null {
-  const native = validClass(
-    (appDetailsHeaderClasses as Record<string, unknown> | undefined)?.HeaderBackgroundImage,
-  );
-  return native ?? translatedClasses?.headerBackgroundImage ?? null;
-}
-
 export function getNativeGameDetailsStatusClasses(): NativeGameDetailsStatusClasses | null {
   const play = playSectionClasses as Record<string, string | undefined> | undefined;
-  const details = appDetailsClasses as Record<string, string | undefined> | undefined;
   const basic = basicAppDetailsSectionStylerClasses as Record<string, string | undefined> | undefined;
   const allowFallback = isViteRuntime() || translatedClasses !== null;
 
@@ -165,18 +152,15 @@ export function getNativeGameDetailsStatusClasses(): NativeGameDetailsStatusClas
   const problem = pick(play?.CloudSyncProblem, translatedClasses?.problem, FALLBACK_CLASSES.problem);
   const syncing = pick(play?.CloudSynching, translatedClasses?.syncing, FALLBACK_CLASSES.syncing);
   const activeValue = pick(play?.CloudStatusUploading, translatedClasses?.activeValue, FALLBACK_CLASSES.activeValue);
-  const appDetailsInnerContainer = validClass(details?.InnerContainer) ?? translatedClasses?.appDetailsInnerContainer ?? null;
   const playSection = pick(basic?.PlaySection, translatedClasses?.playSection, FALLBACK_CLASSES.playSection);
 
   if (!row || !icon || !iconSvg || !label || !problem || !syncing || !activeValue || !playSection) return null;
   if (cachedClasses?.row === row && cachedClasses.icon === icon && cachedClasses.iconSvg === iconSvg
     && cachedClasses.label === label && cachedClasses.problem === problem && cachedClasses.syncing === syncing
     && cachedClasses.activeValue === activeValue
-    && cachedClasses.appDetailsInnerContainer === appDetailsInnerContainer
     && cachedClasses.playSection === playSection) return cachedClasses;
   cachedClasses = {
     row, icon, iconSvg, label, problem, syncing, activeValue,
-    appDetailsInnerContainer,
     playSection,
   };
   return cachedClasses;
