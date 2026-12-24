@@ -458,6 +458,12 @@ export function isFullyIntersecting(entry: StatusIntersection | undefined): bool
     && entry.intersectionRect.height >= entry.boundingClientRect.height - 1);
 }
 
+function isWithinViewport(element: Element): boolean {
+  const { top, right, bottom, left } = element.getBoundingClientRect();
+  const { clientWidth, clientHeight } = element.ownerDocument.documentElement;
+  return top >= -1 && left >= -1 && right <= clientWidth + 1 && bottom <= clientHeight + 1;
+}
+
 type StatusHostWindow = Window & {
   IntersectionObserver?: typeof IntersectionObserver;
   ResizeObserver?: typeof ResizeObserver;
@@ -479,7 +485,9 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
     const hostWindow = getStatusHostWindow(element);
     if (!hostWindow) return;
     let frame: number | null = null;
-    let fullyIntersecting = hostWindow.IntersectionObserver === undefined;
+    // The first intersection entry arrives after a frame. Start from geometry so
+    // a visible row claims the exit status before it can paint as suppressed.
+    let fullyIntersecting = hostWindow.IntersectionObserver === undefined || isWithinViewport(element);
     const watchStyles = () => {
       // Footer and overlay branches can paint over a readable message without
       // changing the row itself, so watch body while active and head style sheets.

@@ -200,6 +200,33 @@ it("attaches visibility listeners and observers only while a same-game lifecycle
   }
 });
 
+it.each([
+  { name: "claims a visible row before the first intersection callback", top: 494, yields: false },
+  { name: "waits for the intersection callback when the row is partly below the viewport", top: 520, yields: true },
+])("$name", async ({ top, yields }) => {
+  const view = { setContext: vi.fn(), sync: vi.fn(), destroy: vi.fn(), clearShowTimeout: vi.fn() };
+  const statusSurface = createAutoSyncStatusSurface(view, createLudusaviStateStore());
+  const releasePage = statusSurface.registerDetailsPage("100");
+  // Browsers deliver the first intersection entry after a frame; this one never arrives.
+  vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+  try {
+    await render(createElement(GameDetailsStatusRow, { appID: "100", model, statusSurface, suppressed: false }));
+    const bounds = { width: 854, height: 30, left: 0, top, right: 854, bottom: top + 30 } as DOMRect;
+    const row = host.querySelector('[data-sdh-ludusavi-status-row="true"]') as HTMLElement;
+    const label = row.querySelector('[data-sdh-ludusavi-status-label="true"]') as HTMLElement;
+    row.getBoundingClientRect = () => bounds;
+    label.getBoundingClientRect = () => bounds;
+    act(() => statusSurface.publish("checking", {
+      source: "lifecycle_exit", lifecycle: "lifecycle_exit", generation: 1,
+      gameName: "Fixture", appID: "100", tracked: true,
+    }));
+    expect(statusSurface.shouldDetailsRowYield("100")).toBe(yields);
+  } finally {
+    releasePage();
+    statusSurface.dispose();
+  }
+});
+
 it("does not re-run NativeStatusSlot checks on deep Activity feed mutations", async () => {
   await render(composeInNativeStatusSlot(header(createElement("div", { className: "native-cloud-placeholder", style: { display: "none" } })), pluginRow()) as ReactElement);
   const placeholder = host.querySelector(".native-cloud-placeholder") as HTMLElement;

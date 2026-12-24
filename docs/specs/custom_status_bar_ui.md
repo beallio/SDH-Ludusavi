@@ -361,7 +361,9 @@ any visible painted, bordered, filtered, shadowed, replaced, or text element sta
 above the icon or label rejects ownership. Visibility observers and document paint
 listeners attach only while a same-game `lifecycle_exit` status is active, and the
 native slot observer watches direct status-slot siblings rather than deep Activity
-descendants. There is no footer-class or theme-name exemption.
+descendants. When exit status starts, the row's first check uses its current viewport
+geometry, so a visible row takes ownership without waiting for an intersection callback
+or painting a transparent frame. There is no footer-class or theme-name exemption.
 
 The existing row intersection, theme visibility, ancestor clipping, and full-label
 overflow guards remain in force. Footer and overlay body mutations plus external
