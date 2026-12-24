@@ -355,23 +355,20 @@ slot, and artwork observers share a mutation-batch guard so these measurements d
 cause an observer feedback loop.
 
 For a complete plugin-owned message, a foreign hit-test result is not by itself
-proof of visual obstruction. The native row can own presentation when conservative
-owner-document paint measurement proves that the full text-node Range rectangles
-and SVG canvas are clear. Transparent interaction containers are inspected together
-with their overflowing descendants and overlay siblings up to the document body.
-Actual background, border, text, image, native/replaced, and generated paint over
-any message part rejects ownership, including paint with `pointer-events: none`.
-Contained border images and generated paint clipped on both axes can be excluded
-only when their known paint box lies outside the message. Unknown or potentially
-spilling effects remain conservative, and active foreign paint animations do not
-establish a clear message until they settle. Unsupported or empty message geometry
-also yields to the fallback. There is no footer-class or theme-name exemption.
+proof of visual obstruction. When `elementsFromPoint` hits only transparent, unpainted
+wrappers above the icon and label bounding points, the native row retains ownership;
+any visible painted, bordered, filtered, shadowed, replaced, or text element stacked
+above the icon or label rejects ownership. Visibility observers and document paint
+listeners attach only while a same-game `lifecycle_exit` status is active, and the
+native slot observer watches direct status-slot siblings rather than deep Activity
+descendants. There is no footer-class or theme-name exemption.
 
 The existing row intersection, theme visibility, ancestor clipping, and full-label
 overflow guards remain in force. Footer and overlay body mutations plus external
-transition/animation start, end, and cancel events recheck availability through the
-existing coalesced frame scheduler. Paint measurement does not move the row, change
-artwork allocation, alter active observations, or call a status hide/settlement path.
+transition/animation start, end, and cancel events recheck availability while exit
+status is active through the coalesced frame scheduler. Paint measurement does not move
+the row, change artwork allocation, alter active observations, or call a status
+hide/settlement path.
 Startup protection and native Steam Cloud controls remain unchanged.
 
 

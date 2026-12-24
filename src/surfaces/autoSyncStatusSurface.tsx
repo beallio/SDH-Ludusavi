@@ -43,6 +43,7 @@ export type DetailsStatusOwner = Readonly<{
 export type DetailsStatusPresentationSurface = Readonly<{
   subscribeDetailsPresentation(listener: () => void): () => void;
   shouldDetailsRowYield(appID: string): boolean;
+  wantsDetailsOwner?(appID: string): boolean;
   registerDetailsPage(appID: string): () => void;
   registerDetailsOwner(owner: DetailsStatusOwner): () => void;
 }>;
@@ -313,6 +314,12 @@ export function createAutoSyncStatusSurface(
     },
 
     shouldDetailsRowYield,
+
+    wantsDetailsOwner(appID: string) {
+      return currentAutoSyncStatusState.visible
+        && currentAutoSyncStatusState.lifecycle === "lifecycle_exit"
+        && currentAutoSyncStatusState.appID === appID;
+    },
 
     registerDetailsPage(appID: string) {
       const token = ++nextDetailsPageToken;

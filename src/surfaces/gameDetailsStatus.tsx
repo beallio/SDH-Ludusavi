@@ -8,7 +8,6 @@ import { getAppDetailsForAppID, getAppOverviewForAppID, subscribeToAppDetails } 
 import { selectGameDetailsStatus, getSteamCloudEligibility, type GameDetailsStatusViewModel } from "./gameDetailsStatusModel";
 import { nativeIconSvgForAutoSyncStatus } from "./nativeGameDetailsStatusIcon";
 import type { DetailsStatusPresentationSurface } from "./autoSyncStatusSurface";
-import { isNativeStatusMessageUnoccluded } from "./nativeStatusMessageVisibility";
 import { ensureStatusRowFallbackStyles, getNativeGameDetailsStatusClasses, type NativeGameDetailsStatusClasses } from "./gameDetailsStatusClasses";
 
 const GAME_DETAILS_ROUTE = "/library/app/:appid";
@@ -17,7 +16,7 @@ const GAME_DETAILS_ROUTE = "/library/app/:appid";
 // update an already-mounted details page without a navigation.
 const GAME_DETAILS_ROUTE_REPLACEMENT_GRACE_MS = 2_500;
 // Bump when an existing route wrapper cannot render the newest status-row contract.
-const GAME_DETAILS_ROUTE_RENDER_VERSION = 26;
+const GAME_DETAILS_ROUTE_RENDER_VERSION = 27;
 const PAINT_SUPPRESSED_MARKER = "data-sdh-ludusavi-paint-suppressed";
 const paintMeasurements = new WeakSet<Node>();
 
@@ -357,12 +356,21 @@ function NativeStatusSlot({ nativeStatus, row, classes }: NativeStatusSlotProps)
       }
       setNativeOccupied(occupied);
     };
-    update();
     const HostMutationObserver = getStatusHostWindow(element)?.MutationObserver;
     const observer = HostMutationObserver ? new HostMutationObserver((records) => {
+      if (records.some((record) => record.type === "childList")) observeTargets();
       if (records.some((record) => !isStatusPaintMeasurement(record))) update();
     }) : null;
-    observer?.observe(parent, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden"] });
+    const observeTargets = () => {
+      observer?.disconnect();
+      observer?.observe(parent, { childList: true });
+      for (let sibling = element.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+        if (sibling.classList.contains(classes.playSection)) break;
+        observer?.observe(sibling, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
+      }
+    };
+    update();
+    observeTargets();
     return () => observer?.disconnect();
   }, [element, classes]);
   return createElement(Fragment, null,
@@ -388,7 +396,15 @@ export function detailsRowPaintStyle(suppressed: boolean): Pick<CSSProperties, "
 
 export function GameDetailsStatusRow({ appID, model, statusSurface, suppressed, classes: providedClasses, nativeOccupied = false, onElement }: GameDetailsStatusRowProps): ReactNode {
   const [element, setElement] = useState<HTMLDivElement | null>(null);
-  const visible = useVisibleLayout(element, model.label);
+  const needsOwnership = useSyncExternalStore(
+    statusSurface.subscribeDetailsPresentation,
+    () => statusSurface.wantsDetailsOwner?.(appID) ?? true,
+    () => statusSurface.wantsDetailsOwner?.(appID) ?? true,
+  );
+  const visible = useVisibleLayout(
+    needsOwnership && model.canOwnStatusArea && !nativeOccupied ? element : null,
+    model.label,
+  );
   const classes = providedClasses ?? getNativeGameDetailsStatusClasses();
   useLayoutEffect(() => {
     if (!model.canOwnStatusArea || !visible || nativeOccupied) return;
@@ -456,25 +472,17 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
   const [visible, setVisible] = useState(false);
   const scheduleVisibilityCheck = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
-    if (!element) return;
+    if (!element) {
+      setVisible(false);
+      return;
+    }
     const hostWindow = getStatusHostWindow(element);
     if (!hostWindow) return;
     let frame: number | null = null;
     let fullyIntersecting = hostWindow.IntersectionObserver === undefined;
     const watchStyles = () => {
-      mutationObserver?.observe(element, {
-        attributes: true,
-        attributeFilter: ["class", "style", "hidden"],
-        childList: true,
-        characterData: true,
-        subtree: true,
-      });
-      for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
-        if (ancestor !== element.ownerDocument.body) mutationObserver?.observe(ancestor, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
-      }
       // Footer and overlay branches can paint over a readable message without
-      // changing the row or its ancestors. Observe body descendants so their
-      // paint changes release or reacquire ownership without a label update.
+      // changing the row itself, so watch body while active and head style sheets.
       const body = element.ownerDocument.body;
       if (body) mutationObserver?.observe(body, {
         attributes: true,
@@ -483,7 +491,7 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
         characterData: true,
         subtree: true,
       });
-      if (element.ownerDocument.head) mutationObserver?.observe(element.ownerDocument.head, { childList: true, characterData: true, subtree: true, attributes: true });
+      if (element.ownerDocument.head) mutationObserver?.observe(element.ownerDocument.head, { childList: true });
     };
     const update = () => {
       frame = null;
@@ -575,6 +583,74 @@ function hasCompleteNativeStatusMessage(element: HTMLElement): boolean {
   return Boolean(label?.textContent?.trim() && icon?.querySelector("svg"));
 }
 
+const REPLACED_PAINT_TAGS = new Set([
+  "AUDIO", "BUTTON", "CANVAS", "EMBED", "IFRAME", "IMG", "INPUT", "METER",
+  "OBJECT", "PROGRESS", "SELECT", "SVG", "TEXTAREA", "VIDEO",
+]);
+
+function isTransparentPaint(value: string | undefined): boolean {
+  if (!value) return true;
+  const color = value.trim().toLowerCase();
+  if (color === "" || color === "transparent") return true;
+  if (/^rgba\([^)]*,\s*0(?:\.0+)?\s*\)$/.test(color)) return true;
+  if (/^hsla\([^)]*,\s*0(?:\.0+)?%?\s*\)$/.test(color)) return true;
+  if (/^#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)$/.test(color)) return true;
+  return false;
+}
+
+function isPaintedOverlayElement(element: Element, hostWindow: Window): boolean {
+  const style = hostWindow.getComputedStyle?.(element);
+  if (!style) return true;
+  if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse"
+    || (style.opacity !== "" && Number(style.opacity) <= 0)) return false;
+  if (REPLACED_PAINT_TAGS.has(element.tagName.toUpperCase())) return true;
+  if (!isTransparentPaint(style.backgroundColor)) return true;
+  if (style.backgroundImage && style.backgroundImage !== "none") return true;
+  if (style.boxShadow && style.boxShadow !== "none") return true;
+  if (style.filter && style.filter !== "none") return true;
+  const backdrop = style.backdropFilter || (style as unknown as Record<string, string>).webkitBackdropFilter;
+  if (backdrop && backdrop !== "none") return true;
+  for (const side of ["Top", "Right", "Bottom", "Left"] as const) {
+    const record = style as unknown as Record<string, string>;
+    const width = Number.parseFloat(record[`border${side}Width`] || "0");
+    const borderStyle = record[`border${side}Style`] || "solid";
+    if (width > 0 && borderStyle !== "none" && borderStyle !== "hidden"
+      && !isTransparentPaint(record[`border${side}Color`])) return true;
+  }
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3 && child.nodeValue?.trim()) return true;
+  }
+  return false;
+}
+
+function isMessageStackClear(row: HTMLElement, hostDocument: Document, hostWindow: Window): boolean {
+  if (typeof hostDocument.elementsFromPoint !== "function") return false;
+  const label = row.querySelector<HTMLElement>('[data-sdh-ludusavi-status-label="true"]');
+  const iconSvg = row.querySelector<SVGElement>('[data-sdh-ludusavi-status-icon="true"] svg');
+  if (!label || !iconSvg) return false;
+  const labelRect = label.getBoundingClientRect();
+  const iconRect = iconSvg.getBoundingClientRect();
+  if (labelRect.width <= 0 || labelRect.height <= 0 || iconRect.width <= 0 || iconRect.height <= 0) return false;
+  const labelCenterX = labelRect.left + labelRect.width / 2;
+  const labelCenterY = labelRect.top + labelRect.height / 2;
+  const points: Array<[number, number]> = [
+    [iconRect.left + iconRect.width / 2, iconRect.top + iconRect.height / 2],
+    [labelCenterX, labelCenterY],
+    [Math.min(labelRect.right, labelRect.left + 2), labelCenterY],
+    [Math.max(labelRect.left, labelRect.right - 2), labelCenterY],
+    [labelCenterX, Math.max(labelRect.top, labelRect.bottom - 2)],
+  ];
+  for (const [x, y] of points) {
+    const stack = hostDocument.elementsFromPoint(x, y);
+    const rowIndex = stack.findIndex((candidate) => candidate === row || row.contains(candidate));
+    if (rowIndex < 0) return false;
+    for (let i = 0; i < rowIndex; i += 1) {
+      if (isPaintedOverlayElement(stack[i], hostWindow)) return false;
+    }
+  }
+  return true;
+}
+
 function isThemedStatusBandVisible(element: HTMLDivElement): boolean {
   const ownerDocument = element.ownerDocument;
   const hostDocument = ownerDocument ?? document;
@@ -601,7 +677,7 @@ function isThemedStatusBandVisible(element: HTMLDivElement): boolean {
   if (typeof hostDocument.elementFromPoint === "function") {
     const top = hostDocument.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     if (top && !element.contains(top)
-      && (!hasCompleteNativeStatusMessage(element) || !isNativeStatusMessageUnoccluded(element, top))) return false;
+      && (!hasCompleteNativeStatusMessage(element) || !isMessageStackClear(element, hostDocument, hostWindow))) return false;
   }
   return true;
 }
