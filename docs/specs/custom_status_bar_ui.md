@@ -441,46 +441,12 @@ using the same optical envelope as the other status icons. The save-outline draw
 and its scale transform are removed. The icon slot, row, label placement, status
 meaning, and active animation are unchanged.
 
-The mounted game-details header also owns a temporary artwork extension in Steam's native
-Gamepad document. This applies to either a visible Steam Cloud band or a Ludusavi row, including
-when no trailer is playing. It selects only the current app's full-size Steam hero or custom
-shortcut hero. Artwork and the status band must belong to the same native
-`appDetailsClasses.InnerContainer`; simultaneous entering/exiting headers cannot borrow
-another route's row or a shared outer ancestor. A full-width, in-flow band must meet
-the unextended artwork's lower edge. Its actual layout height determines the extension;
-transform-scaled screen heights only locate the edge.
-Compact, moved, and genuinely hidden rows do not create a new extension. Hit-testing retains
-normal occlusion rejection; there is no footer exception. Initial measurement runs after
-the native slot's layout effects, not against its temporary hidden row. Image extensions
-share their genuine unextended baseline, original inline styles, and owner token, so
-overlapping mounts cannot add the band twice or let stale cleanup undo a successor.
-Native DOM, stylesheet, scroll, resize, and band-size changes resync the artwork.
-
-The allocator preserves the v0.4.9 native game-view placement. It never writes
-`--CGV-top-panel-height` or `--CGV-image-height`, does not move Play controls or Activity,
-and does not reposition either a Steam Cloud row or a Ludusavi row to pass visibility checks.
-Native visibility, complete-label, and conservative message-paint checks decide
-ownership. Footer interaction padding alone does not reject a readable message;
-genuinely footer-covered or clipped messages still yield to the same-page fallback
-without a layout adjustment.
-
-For recognized Clean Gameview artwork equations, minimum coverage on the native header
-background and matching native image can keep a Metadata trailer full-size without changing
-Metadata's target/video or its shared band allowance. With no matching image, the
-app-attributed native background alone can retain coverage. These are paint reservations,
-not native layout-budget reservations.
-
-Minimum-height and image-extension leases save genuine values/priorities and owner tokens.
-A new lifecycle can adopt them, but a stale lifecycle cannot reacquire a successor's lease
-through a late callback and then remove it during cleanup. External stylesheet or ancestor
-geometry changes invalidate owned natural-height snapshots and remeasure coverage in the
-same scheduled frame. No native budget is temporarily removed or rewritten.
-
-Steam and non-Steam placement, selected theme appearance, Metadata coverage, a no-image
-control, same-game fallback, away-page silence, and retained results were live-checked.
-Other theme layouts can still hide or clip the normal row; they are not changed to force
-native availability.
-The launch-time BrowserView strip remains separate.
+With Clean Gameview, `theme/layout.css` extends the hero artwork coverage in pure CSS behind
+empty, Steam Cloud, and Ludusavi status rows without moving Play controls or Activity, and
+without a JavaScript hero-height observer. This preserves v0.4.9 native game-view placement,
+avoids enter/exit zoom transitions across Steam and non-Steam pages, and never writes
+`--CGV-top-panel-height` or `--CGV-image-height` or rewrites a trailer plugin's inline
+styles. The launch-time BrowserView strip remains separate.
 
 ### Optional CSS Loader theme
 
@@ -505,19 +471,13 @@ already have run. The plugin logs a warning when the reload fails or when CSS Lo
 reply (`{"fails": [[theme_dir, error], ...]}`) lists the `SDH-Ludusavi Status` theme; load
 errors of other themes are ignored.
 
-`layout.css` retains the v0.4.9 empty-slot selectors. It reserves a 30-pixel direct empty
-panel immediately after the Play section, before Activity. Only a native route containing
-that empty panel receives the `--CGV-image-height + 30px` artwork minimum. Populated Steam
-Cloud or Ludusavi rows do not create another spacer, and the stylesheet does not move
-native controls or status rows.
-
-Ludusavi and Metadata can share a native-window WeakMap for an external measured-band
-allowance. The first owner saves the genuine inline variable value/priority, and only the
-current owner restores it. Native minimum-coverage and image-extension leases provide the
-same stale-owner protection independently of that shared allowance. Native coverage does
-not rewrite Metadata's trailer styles or native layout budgets.
-Steam's page-scale transition remains unchanged. Without CSS Loader or with the theme
-disabled, the mounted header's measured artwork extension remains in use.
+`layout.css` retains the v0.4.9 empty-slot selectors and extends Clean Gameview's hero
+artwork minimum (`calc(var(--CGV-image-height, 0px) + 30px)`) whenever the direct sibling
+immediately after the Play section is an empty panel, a Steam Cloud status row, or a
+Ludusavi status row. It reserves a 30-pixel height only for that empty panel before
+Activity; populated Steam Cloud or Ludusavi rows do not create another spacer, and the
+stylesheet does not move native controls or status rows. Steam's page-scale transition
+remains unchanged.
 
 `Save Status` is a three-notch CSS Loader slider: `Default` injects no extra color stylesheet,
 `Clean View` injects a translucent play-section-style background with no top-edge

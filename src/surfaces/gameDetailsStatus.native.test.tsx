@@ -13,14 +13,12 @@ const nativeClasses = vi.hoisted(() => ({
     CloudStatusUploading: "native-status-uploading",
   } as Record<string, string | undefined>,
   root: { PlaySection: "native-play-section" },
-  details: { InnerContainer: "native-inner-container" },
 }));
 const routeMock = vi.hoisted(() => ({ addPatch: vi.fn((_: string, patch: unknown) => patch), removePatch: vi.fn() }));
 vi.mock("@decky/api", () => ({ routerHook: routeMock }));
 vi.mock("@decky/ui", () => ({
   playSectionClasses: nativeClasses.play,
   basicAppDetailsSectionStylerClasses: nativeClasses.root,
-  appDetailsClasses: nativeClasses.details,
 }));
 vi.mock("../utils/logging", () => ({ log: vi.fn() }));
 vi.mock("../utils/steam", () => ({ normalize: (name: string) => name.toLowerCase(), sessionFromAppOverview: () => null }));

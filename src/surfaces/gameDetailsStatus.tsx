@@ -4,9 +4,8 @@ import type { CSSProperties, ReactElement, ReactNode } from "react";
 
 import type { LudusaviStateStore } from "../state/ludusaviState";
 import { sessionFromAppOverview } from "../utils/steam";
-import { getAppDetailsForAppID, getAppOverviewForAppID, getGamepadMainWindow, subscribeToAppDetails } from "../utils/steamRuntime";
+import { getAppDetailsForAppID, getAppOverviewForAppID, subscribeToAppDetails } from "../utils/steamRuntime";
 import { selectGameDetailsStatus, getSteamCloudEligibility, type GameDetailsStatusViewModel } from "./gameDetailsStatusModel";
-import { isStatusPaintMeasurement, measureStatusBandPaint, mountGameDetailsArtworkBackdrop } from "./gameDetailsArtworkBackdrop";
 import { nativeIconSvgForAutoSyncStatus } from "./nativeGameDetailsStatusIcon";
 import type { DetailsStatusPresentationSurface } from "./autoSyncStatusSurface";
 import { isNativeStatusMessageUnoccluded } from "./nativeStatusMessageVisibility";
@@ -18,7 +17,28 @@ const GAME_DETAILS_ROUTE = "/library/app/:appid";
 // update an already-mounted details page without a navigation.
 const GAME_DETAILS_ROUTE_REPLACEMENT_GRACE_MS = 2_500;
 // Bump when an existing route wrapper cannot render the newest status-row contract.
-const GAME_DETAILS_ROUTE_RENDER_VERSION = 25;
+const GAME_DETAILS_ROUTE_RENDER_VERSION = 26;
+const PAINT_SUPPRESSED_MARKER = "data-sdh-ludusavi-paint-suppressed";
+const paintMeasurements = new WeakSet<Node>();
+
+function isStatusPaintMeasurement(record: MutationRecord): boolean {
+  return record.type === "attributes" && record.attributeName === "style" && paintMeasurements.has(record.target);
+}
+
+function measureStatusBandPaint<T>(element: HTMLElement, measure: () => T): T {
+  const style = element.style;
+  if (element.getAttribute?.(PAINT_SUPPRESSED_MARKER) !== "true" || style?.getPropertyValue("opacity") !== "0") return measure();
+  // Some DOM shims expose unknown members as style properties (strings), so check the type.
+  const priority = typeof style.getPropertyPriority === "function" ? style.getPropertyPriority("opacity") : "";
+  paintMeasurements.add(element);
+  style.removeProperty("opacity");
+  try {
+    return measure();
+  } finally {
+    style.setProperty("opacity", "0", priority);
+    queueMicrotask(() => paintMeasurements.delete(element));
+  }
+}
 const EXTERNAL_PAINT_EVENTS = [
   "transitionstart", "transitionend", "transitioncancel",
   "animationstart", "animationend", "animationcancel",
@@ -279,11 +299,6 @@ function ActiveGameDetailsStatusHeader({ appID, header, headerProps, store, stat
     () => statusSurface.shouldDetailsRowYield(appID),
     () => statusSurface.shouldDetailsRowYield(appID),
   );
-  useLayoutEffect(() => {
-    const hostWindow = getGamepadMainWindow();
-    if (!hostWindow) return;
-    return mountGameDetailsArtworkBackdrop(hostWindow, appID);
-  }, [appID]);
   useEffect(() => {
     const refreshDetails = () => setDetails(getAppDetailsForAppID(appID));
     refreshDetails();
