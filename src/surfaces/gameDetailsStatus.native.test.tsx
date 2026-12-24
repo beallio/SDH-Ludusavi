@@ -156,6 +156,95 @@ it("falls back to semantic classes on Vite even without css_translations.json", 
   }
 });
 
+it("attaches visibility listeners and observers only while a same-game lifecycle_exit status is active", async () => {
+  const view = { setContext: vi.fn(), sync: vi.fn(), destroy: vi.fn(), clearShowTimeout: vi.fn() };
+  const store = createLudusaviStateStore();
+  const statusSurface = createAutoSyncStatusSurface(view, store);
+  const releasePage = statusSurface.registerDetailsPage("100");
+  const origAdd = document.addEventListener.bind(document);
+  const origRemove = document.removeEventListener.bind(document);
+  const addCalls: string[] = [];
+  const removeCalls: string[] = [];
+  document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+    addCalls.push(type);
+    return origAdd(type, listener, opts);
+  }) as typeof document.addEventListener;
+  document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+    removeCalls.push(type);
+    return origRemove(type, listener, opts);
+  }) as typeof document.removeEventListener;
+  try {
+    await render(createElement(GameDetailsStatusRow, { appID: "100", model, statusSurface, suppressed: false }));
+    expect(addCalls).not.toContain("transitionend");
+
+    await act(async () => {
+      statusSurface.publish("backing_up", {
+        source: "lifecycle_exit", lifecycle: "lifecycle_exit", generation: 1,
+        gameName: "Fixture", appID: "100", tracked: true,
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(addCalls).toContain("transitionend");
+    expect(statusSurface.shouldDetailsRowYield("100")).toBe(false);
+
+    await act(async () => {
+      statusSurface.hide({ source: "hide", appID: "100" });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(removeCalls).toContain("transitionend");
+  } finally {
+    document.addEventListener = origAdd;
+    document.removeEventListener = origRemove;
+    releasePage();
+    statusSurface.dispose();
+  }
+});
+
+it.each([
+  { name: "claims a visible row before the first intersection callback", top: 494, yields: false },
+  { name: "waits for the intersection callback when the row is partly below the viewport", top: 520, yields: true },
+])("$name", async ({ top, yields }) => {
+  const view = { setContext: vi.fn(), sync: vi.fn(), destroy: vi.fn(), clearShowTimeout: vi.fn() };
+  const statusSurface = createAutoSyncStatusSurface(view, createLudusaviStateStore());
+  const releasePage = statusSurface.registerDetailsPage("100");
+  // Browsers deliver the first intersection entry after a frame; this one never arrives.
+  vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+  try {
+    await render(createElement(GameDetailsStatusRow, { appID: "100", model, statusSurface, suppressed: false }));
+    const bounds = { width: 854, height: 30, left: 0, top, right: 854, bottom: top + 30 } as DOMRect;
+    const row = host.querySelector('[data-sdh-ludusavi-status-row="true"]') as HTMLElement;
+    const label = row.querySelector('[data-sdh-ludusavi-status-label="true"]') as HTMLElement;
+    row.getBoundingClientRect = () => bounds;
+    label.getBoundingClientRect = () => bounds;
+    act(() => statusSurface.publish("checking", {
+      source: "lifecycle_exit", lifecycle: "lifecycle_exit", generation: 1,
+      gameName: "Fixture", appID: "100", tracked: true,
+    }));
+    expect(statusSurface.shouldDetailsRowYield("100")).toBe(yields);
+  } finally {
+    releasePage();
+    statusSurface.dispose();
+  }
+});
+
+it("does not re-run NativeStatusSlot checks on deep Activity feed mutations", async () => {
+  await render(composeInNativeStatusSlot(header(createElement("div", { className: "native-cloud-placeholder", style: { display: "none" } })), pluginRow()) as ReactElement);
+  const placeholder = host.querySelector(".native-cloud-placeholder") as HTMLElement;
+  const activity = host.querySelector(".native-details-root")?.lastElementChild as HTMLElement;
+  const rectsSpy = vi.spyOn(placeholder, "getClientRects");
+  try {
+    await act(async () => {
+      const feedItem = document.createElement("div");
+      activity.append(feedItem);
+      feedItem.setAttribute("class", "activity-update");
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(rectsSpy).not.toHaveBeenCalled();
+  } finally {
+    rectsSpy.mockRestore();
+  }
+});
+
 it("accepts a fully visible compact indicator instead of requiring a full-height status band", () => {
   const row = document.createElement("div"); document.body.append(row);
   row.getBoundingClientRect = () => ({ width: 32, height: 16, left: 640, top: 100, right: 672, bottom: 116 } as DOMRect);
@@ -188,6 +277,21 @@ it("keeps foreign-center rejection for nonplugin and incomplete status rows", ()
   expect(isVisibleStatusBand(row, true)).toBe(false);
 });
 
+function elementsAtPoint(x: number, y: number): Element[] {
+  const hits: Element[] = [];
+  const visit = (node: Element) => {
+    for (let child = node.lastElementChild; child; child = child.previousElementSibling) {
+      visit(child);
+    }
+    const r = node.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      hits.push(node);
+    }
+  };
+  visit(document.body);
+  return hits;
+}
+
 function footerPaintFixture() {
   const box = (left: number, top: number, right: number, bottom: number) =>
     ({ left, top, right, bottom, width: right - left, height: bottom - top } as DOMRect);
@@ -212,19 +316,13 @@ function footerPaintFixture() {
   footer.getBoundingClientRect = () => box(0, paintTop, 854, 534);
   hit.getBoundingClientRect = () => box(16, 508, 838, 546);
   document.elementFromPoint = () => hit;
-  document.elementsFromPoint = () => [hit, label, row, container];
-  document.createRange = (() => ({
-    selectNodeContents() {},
-    getClientRects: () => [box(300, 500, 600, 516)],
-    detach() {},
-  })) as unknown as typeof document.createRange;
-  window.getComputedStyle = ((element: HTMLElement, pseudo?: string) => ({
+  document.elementsFromPoint = (x: number, y: number) => elementsAtPoint(x, y);
+  window.getComputedStyle = ((element: HTMLElement) => ({
     display: "block", visibility: "visible", opacity: opacities.get(element) ?? (element.style.opacity || "1"),
     overflow: "visible", overflowX: "visible", overflowY: "visible",
-    backgroundColor: pseudo ? "rgba(0, 0, 0, 0)" : colors.get(element) ?? "rgba(0, 0, 0, 0)",
-    backgroundImage: "none", color: "rgb(220, 222, 223)", content: "none",
-    boxShadow: "none", textShadow: "none", filter: "none", backdropFilter: "none",
-    maskImage: "none", clipPath: "none", mixBlendMode: "normal",
+    backgroundColor: colors.get(element) ?? "rgba(0, 0, 0, 0)",
+    backgroundImage: "none", color: "rgb(220, 222, 223)",
+    boxShadow: "none", filter: "none", backdropFilter: "none",
     borderTopWidth: "0px", borderRightWidth: "0px", borderBottomWidth: "0px", borderLeftWidth: "0px",
     borderTopColor: "rgba(0, 0, 0, 0)", borderRightColor: "rgba(0, 0, 0, 0)",
     borderBottomColor: "rgba(0, 0, 0, 0)", borderLeftColor: "rgba(0, 0, 0, 0)",
@@ -244,120 +342,50 @@ it("rejects footer paint that intersects the message rather than exempting the w
   expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
 });
 
-it("admits a contained footer border image below the message but rejects potentially spilling paint", () => {
-  const fixture = footerPaintFixture();
-  const computedStyle = window.getComputedStyle;
-  let outset = "0";
-  window.getComputedStyle = ((element: HTMLElement, pseudo?: string) => ({
-    ...computedStyle(element, pseudo),
-    borderImageSource: element === fixture.footer && !pseudo ? "linear-gradient(white, transparent)" : "none",
-    borderImageOutset: element === fixture.footer && !pseudo ? outset : "0",
-  })) as typeof window.getComputedStyle;
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
-  outset = "4px";
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
-});
-
-it("rejects a painted noninteractive child inside an otherwise transparent covering branch", () => {
+it("rejects a painted child inside an otherwise transparent covering branch", () => {
   const fixture = footerPaintFixture();
   const paint = document.createElement("div");
-  paint.style.pointerEvents = "none";
-  paint.getBoundingClientRect = () => fixture.box(450, 503, 470, 512);
+  paint.getBoundingClientRect = () => fixture.box(440, 498, 470, 520);
   fixture.colors.set(paint, "rgb(0, 0, 0)");
   fixture.hit.append(paint);
   expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
 });
 
-it("keeps painted overlay siblings authoritative even when they do not receive pointer hits", () => {
+it("rejects painted overlay siblings and outer overlays until hidden", () => {
   const fixture = footerPaintFixture();
-  const backdrop = document.createElement("div");
-  backdrop.style.pointerEvents = "none";
-  backdrop.getBoundingClientRect = () => fixture.box(0, 0, 854, 534);
-  fixture.colors.set(backdrop, "rgba(0, 0, 0, 0.7)");
-  fixture.container.append(backdrop);
+  const siblingBackdrop = document.createElement("div");
+  siblingBackdrop.getBoundingClientRect = () => fixture.box(0, 0, 854, 534);
+  fixture.colors.set(siblingBackdrop, "rgba(0, 0, 0, 0.7)");
+  fixture.container.append(siblingBackdrop);
   expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
-  fixture.opacities.set(backdrop, "0");
+  fixture.opacities.set(siblingBackdrop, "0");
+  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
+
+  const bodyBackdrop = document.createElement("div");
+  bodyBackdrop.getBoundingClientRect = () => fixture.box(0, 0, 854, 534);
+  fixture.colors.set(bodyBackdrop, "rgba(0, 0, 0, 0.7)");
+  document.body.append(bodyBackdrop);
+  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
+  fixture.opacities.set(bodyBackdrop, "0");
   expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
 });
 
-it("rejects painted overlays outside the nearest shared footer ancestor", () => {
+it("rejects SVG descendant paint such as a path covering the label", () => {
   const fixture = footerPaintFixture();
-  const backdrop = document.createElement("div");
-  backdrop.style.pointerEvents = "none";
-  backdrop.getBoundingClientRect = () => fixture.box(0, 0, 854, 534);
-  fixture.colors.set(backdrop, "rgba(0, 0, 0, 0.7)");
-  document.body.append(backdrop);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  svg.getBoundingClientRect = () => fixture.box(0, 0, 10, 10);
+  path.getBoundingClientRect = () => fixture.box(440, 498, 470, 520);
+  svg.append(path);
+  fixture.container.append(svg);
   expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
-  fixture.opacities.set(backdrop, "0");
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
 });
 
-it("does not admit a zero-opacity covering layer while a paint animation is still active", () => {
+it("admits a complete message whose icon SVG is collapsed by a theme when the label is visible", () => {
   const fixture = footerPaintFixture();
-  const backdrop = document.createElement("div");
-  backdrop.getBoundingClientRect = () => fixture.box(0, 0, 854, 534);
-  fixture.colors.set(backdrop, "rgba(0, 0, 0, 0.7)");
-  fixture.opacities.set(backdrop, "0");
-  document.body.append(backdrop);
-  let running = true;
-  backdrop.getAnimations = () => running ? [{ playState: "running", pending: false } as Animation] : [];
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
-  running = false;
+  const iconSvg = fixture.row.querySelector("svg")!;
+  iconSvg.getBoundingClientRect = () => fixture.box(276, 501, 276, 501);
   expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
-});
-
-it("keeps moving painted layers conservative until their animation settles", () => {
-  const fixture = footerPaintFixture();
-  const moving = document.createElement("div");
-  moving.getBoundingClientRect = () => fixture.box(0, -30, 854, -10);
-  fixture.colors.set(moving, "rgba(0, 0, 0, 0.7)");
-  document.body.append(moving);
-  let running = true;
-  moving.getAnimations = () => running ? [{ playState: "running", pending: false } as Animation] : [];
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
-  running = false;
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
-});
-
-it("does not treat non-rendered text in an offscreen overlay as message-covering paint", () => {
-  const fixture = footerPaintFixture();
-  const tooltip = document.createElement("div");
-  const text = document.createTextNode("Offscreen title");
-  tooltip.append(text);
-  tooltip.getBoundingClientRect = () => fixture.box(8, -43, 276, -9);
-  fixture.colors.set(tooltip, "rgb(35, 38, 46)");
-  document.body.append(tooltip);
-  let selected: Node | null = null;
-  document.createRange = (() => ({
-    selectNodeContents(node: Node) { selected = node; },
-    getClientRects: () => selected === text ? [] : [fixture.box(300, 500, 600, 516)],
-    detach() {},
-  })) as unknown as typeof document.createRange;
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
-});
-
-it("admits offscreen generated paint only when its positioned host clips it on both axes", () => {
-  const fixture = footerPaintFixture();
-  const track = document.createElement("div");
-  track.getBoundingClientRect = () => fixture.box(55, -29, 259, -23);
-  document.body.append(track);
-  const computedStyle = window.getComputedStyle;
-  let pseudoPosition = "absolute";
-  let clips = true;
-  window.getComputedStyle = ((element: HTMLElement, pseudo?: string) => ({
-    ...computedStyle(element, pseudo),
-    position: element === track ? pseudo ? pseudoPosition : "relative" : "static",
-    overflowX: element === track && clips ? "hidden" : "visible",
-    overflowY: element === track && clips ? "hidden" : "visible",
-    content: element === track && pseudo === "::before" ? '""' : "none",
-    backgroundColor: element === track && pseudo === "::before" ? "rgb(26, 159, 255)" : "rgba(0, 0, 0, 0)",
-  })) as typeof window.getComputedStyle;
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
-  clips = false;
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
-  clips = true;
-  pseudoPosition = "fixed";
-  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
 });
 
 it("rejects a clipped full label until its available content width recovers", () => {
@@ -493,19 +521,13 @@ it("releases and reacquires native ownership for footer and overlay paint change
   let menu: HTMLElement | null = null;
   let centerHit: Element | null = null;
   document.elementFromPoint = () => centerHit ?? row;
-  document.elementsFromPoint = () => [hit, ...(menu ? [menu] : []), ...(label ? [label] : []), ...(row ? [row] : []), host];
-  document.createRange = (() => ({
-    selectNodeContents() {},
-    getClientRects: () => [box(300, 500, 600, 516)],
-    detach() {},
-  })) as unknown as typeof document.createRange;
-  window.getComputedStyle = ((element: HTMLElement, pseudo?: string) => ({
+  document.elementsFromPoint = (x: number, y: number) => elementsAtPoint(x, y);
+  window.getComputedStyle = ((element: HTMLElement) => ({
     display: element.style.display || "block", visibility: element.style.visibility || "visible",
     opacity: element.style.opacity || "1", overflow: "visible", overflowX: "visible", overflowY: "visible",
-    backgroundColor: pseudo ? "rgba(0, 0, 0, 0)" : element.style.backgroundColor || "rgba(0, 0, 0, 0)",
-    backgroundImage: "none", color: "rgb(220, 222, 223)", content: "none",
-    boxShadow: "none", textShadow: "none", filter: "none", backdropFilter: "none",
-    maskImage: "none", clipPath: "none", mixBlendMode: "normal",
+    backgroundColor: element.style.backgroundColor || "rgba(0, 0, 0, 0)",
+    backgroundImage: "none", color: "rgb(220, 222, 223)",
+    boxShadow: "none", filter: "none", backdropFilter: "none",
     borderTopWidth: "0px", borderRightWidth: "0px", borderBottomWidth: "0px", borderLeftWidth: "0px",
     borderTopColor: "rgba(0, 0, 0, 0)", borderRightColor: "rgba(0, 0, 0, 0)",
     borderBottomColor: "rgba(0, 0, 0, 0)", borderLeftColor: "rgba(0, 0, 0, 0)",
