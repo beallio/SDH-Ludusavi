@@ -139,6 +139,38 @@ describe("details-row status ownership", () => {
     expect(activeObservation.generation).toBe(12);
   });
 
+  it("reports wantsDetailsOwner only when a registered exit page matches active visible exit status", () => {
+    const store = trackedStore();
+    const view = { setContext: vi.fn(), sync: vi.fn(), destroy: vi.fn(), clearShowTimeout: vi.fn() };
+    const surface = createAutoSyncStatusSurface(view, store);
+
+    surface.publish("backing_up", {
+      source: "lifecycle_exit", lifecycle: "lifecycle_exit", generation: 1,
+      gameName: "Fixture", appID: "100", tracked: true,
+    });
+    expect(surface.wantsDetailsOwner?.("100")).toBe(false);
+
+    const releasePage = surface.registerDetailsPage("100");
+    expect(surface.wantsDetailsOwner?.("100")).toBe(true);
+    expect(surface.wantsDetailsOwner?.("101")).toBe(false);
+
+    surface.publish("checking", {
+      source: "lifecycle_start", lifecycle: "lifecycle_start", generation: 2,
+      gameName: "Fixture", appID: "100", tracked: true,
+    });
+    expect(surface.wantsDetailsOwner?.("100")).toBe(false);
+
+    surface.publish("backing_up", {
+      source: "lifecycle_exit", lifecycle: "lifecycle_exit", generation: 3,
+      gameName: "Fixture", appID: "100", tracked: true,
+    });
+    expect(surface.wantsDetailsOwner?.("100")).toBe(true);
+
+    surface.hide();
+    expect(surface.wantsDetailsOwner?.("100")).toBe(false);
+    releasePage();
+  });
+
   it("resyncs the latest retained exit work on its page without republishing it", () => {
     const store = trackedStore();
     const view = { setContext: vi.fn(), sync: vi.fn(), destroy: vi.fn(), clearShowTimeout: vi.fn() };

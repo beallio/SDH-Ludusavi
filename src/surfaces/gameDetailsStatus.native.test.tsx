@@ -343,6 +343,24 @@ it("rejects painted overlay siblings and outer overlays until hidden", () => {
   expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
 });
 
+it("rejects SVG descendant paint such as a path covering the label", () => {
+  const fixture = footerPaintFixture();
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  svg.getBoundingClientRect = () => fixture.box(0, 0, 10, 10);
+  path.getBoundingClientRect = () => fixture.box(440, 498, 470, 520);
+  svg.append(path);
+  fixture.container.append(svg);
+  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
+});
+
+it("admits a complete message whose icon SVG is collapsed by a theme when the label is visible", () => {
+  const fixture = footerPaintFixture();
+  const iconSvg = fixture.row.querySelector("svg")!;
+  iconSvg.getBoundingClientRect = () => fixture.box(276, 501, 276, 501);
+  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
+});
+
 it("rejects a clipped full label until its available content width recovers", () => {
   const row = document.createElement("div");
   const label = document.createElement("span");

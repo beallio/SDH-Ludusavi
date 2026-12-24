@@ -603,7 +603,8 @@ function isPaintedOverlayElement(element: Element, hostWindow: Window): boolean 
   if (!style) return true;
   if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse"
     || (style.opacity !== "" && Number(style.opacity) <= 0)) return false;
-  if (REPLACED_PAINT_TAGS.has(element.tagName.toUpperCase())) return true;
+  if (REPLACED_PAINT_TAGS.has(element.tagName.toUpperCase())
+    || (typeof element.closest === "function" && element.closest("svg") !== null)) return true;
   if (!isTransparentPaint(style.backgroundColor)) return true;
   if (style.backgroundImage && style.backgroundImage !== "none") return true;
   if (style.boxShadow && style.boxShadow !== "none") return true;
@@ -627,19 +628,23 @@ function isMessageStackClear(row: HTMLElement, hostDocument: Document, hostWindo
   if (typeof hostDocument.elementsFromPoint !== "function") return false;
   const label = row.querySelector<HTMLElement>('[data-sdh-ludusavi-status-label="true"]');
   const iconSvg = row.querySelector<SVGElement>('[data-sdh-ludusavi-status-icon="true"] svg');
-  if (!label || !iconSvg) return false;
+  if (!label) return false;
   const labelRect = label.getBoundingClientRect();
-  const iconRect = iconSvg.getBoundingClientRect();
-  if (labelRect.width <= 0 || labelRect.height <= 0 || iconRect.width <= 0 || iconRect.height <= 0) return false;
+  if (labelRect.width <= 0 || labelRect.height <= 0) return false;
   const labelCenterX = labelRect.left + labelRect.width / 2;
   const labelCenterY = labelRect.top + labelRect.height / 2;
   const points: Array<[number, number]> = [
-    [iconRect.left + iconRect.width / 2, iconRect.top + iconRect.height / 2],
     [labelCenterX, labelCenterY],
     [Math.min(labelRect.right, labelRect.left + 2), labelCenterY],
     [Math.max(labelRect.left, labelRect.right - 2), labelCenterY],
     [labelCenterX, Math.max(labelRect.top, labelRect.bottom - 2)],
   ];
+  if (iconSvg) {
+    const iconRect = iconSvg.getBoundingClientRect();
+    if (iconRect.width > 0 && iconRect.height > 0) {
+      points.unshift([iconRect.left + iconRect.width / 2, iconRect.top + iconRect.height / 2]);
+    }
+  }
   for (const [x, y] of points) {
     const stack = hostDocument.elementsFromPoint(x, y);
     const rowIndex = stack.findIndex((candidate) => candidate === row || row.contains(candidate));

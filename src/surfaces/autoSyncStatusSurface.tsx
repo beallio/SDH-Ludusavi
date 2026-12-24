@@ -317,8 +317,8 @@ export function createAutoSyncStatusSurface(
 
     wantsDetailsOwner(appID: string) {
       return currentAutoSyncStatusState.visible
-        && currentAutoSyncStatusState.lifecycle === "lifecycle_exit"
-        && currentAutoSyncStatusState.appID === appID;
+        && currentAutoSyncStatusState.appID === appID
+        && detailsPageClaimsExit(currentAutoSyncStatusState);
     },
 
     registerDetailsPage(appID: string) {
