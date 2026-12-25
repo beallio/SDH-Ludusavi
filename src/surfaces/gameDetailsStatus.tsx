@@ -687,7 +687,10 @@ function isThemedStatusBandVisible(element: HTMLDivElement): boolean {
   }
   const root = hostDocument.documentElement;
   if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= root.clientHeight || rect.left >= root.clientWidth) return false;
-  if (typeof hostDocument.elementFromPoint === "function") {
+  // Steam sets pointer-events: none on a page that is leaving. Hit tests then skip
+  // the row, so a miss does not mean that something covers it.
+  if (typeof hostDocument.elementFromPoint === "function"
+    && hostWindow.getComputedStyle?.(element)?.pointerEvents !== "none") {
     const top = hostDocument.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     if (top && !element.contains(top)
       && (!hasCompleteNativeStatusMessage(element) || !isMessageStackClear(element, hostDocument, hostWindow))) return false;

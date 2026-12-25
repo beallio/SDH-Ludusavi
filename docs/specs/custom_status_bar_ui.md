@@ -364,6 +364,9 @@ native slot observer watches direct status-slot siblings rather than deep Activi
 descendants. When exit status starts, the row's first check uses its current viewport
 geometry, so a visible row takes ownership without waiting for an intersection callback
 or painting a transparent frame. There is no footer-class or theme-name exemption.
+Steam sets `pointer-events: none` on a game page that is leaving, which removes the row
+from hit testing. The hit test is skipped in that state, so the row keeps ownership until
+the page fades out and the fallback strip does not flash.
 
 The existing row intersection, theme visibility, ancestor clipping, and full-label
 overflow guards remain in force. Footer and overlay body mutations plus external
