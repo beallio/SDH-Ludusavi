@@ -6,8 +6,8 @@ mod process;
 use client::Runner;
 pub(crate) use client::{ConfigMarkerSnapshot, LudusaviPaths};
 use client::{LudusaviClient, find_flatpak, game_objects};
-pub(crate) use process::ProcessGroupCompletion;
 use process::ProcessManager;
+pub(crate) use process::{PidFd, ProcessGroupCompletion};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

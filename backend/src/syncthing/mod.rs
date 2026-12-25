@@ -133,6 +133,7 @@ impl WatchShared {
         let Some(join) = thread.take() else {
             return true;
         };
+        join.thread().unpark();
         while !join.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -612,12 +613,19 @@ fn run_watch(
         } else {
             Duration::from_secs(1)
         };
-        if !remaining.is_zero() {
-            let until = Instant::now() + remaining;
-            while !stop.load(Ordering::Acquire) && Instant::now() < until {
-                thread::sleep(Duration::from_millis(20));
-            }
+        // Also limits the request rate: a busy Syncthing answers /rest/events at once.
+        pause_unless_stopped(&stop, remaining);
+    }
+}
+
+fn pause_unless_stopped(stop: &AtomicBool, pause: Duration) {
+    let until = Instant::now() + pause;
+    while !stop.load(Ordering::Acquire) {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
         }
+        thread::park_timeout(remaining);
     }
 }
 
@@ -636,6 +644,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_pause_sleeps_through_and_ends_early_when_stopped() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let (paused, wakeups) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            let before = crate::procfs::voluntary_switches();
+            let started = Instant::now();
+            pause_unless_stopped(&worker_stop, Duration::from_millis(500));
+            let elapsed = started.elapsed();
+            paused
+                .send((crate::procfs::voluntary_switches() - before, elapsed))
+                .unwrap();
+            pause_unless_stopped(&worker_stop, Duration::from_secs(30));
+        });
+        let watch = WatchShared {
+            game_name: None,
+            app_id: None,
+            latest: Arc::new(Mutex::new(Value::Null)),
+            stop,
+            thread: Arc::new(Mutex::new(Some(thread))),
+        };
+        let (switches, elapsed) = wakeups.recv().unwrap();
+        assert!(elapsed >= Duration::from_millis(500));
+        // One real wait plus a few fixed-cost sleeps; 20 ms polling needs about 25.
+        assert!(switches <= 15, "{switches} wakeups in one pause");
+        // Let the worker enter its second pause, so only a wakeup can end it in time.
+        thread::sleep(Duration::from_millis(100));
+        assert!(watch.stop_until(Instant::now() + Duration::from_secs(5)));
+    }
 
     #[test]
     fn ttl_expiry_removes_owned_watch_without_a_stop_call() {
