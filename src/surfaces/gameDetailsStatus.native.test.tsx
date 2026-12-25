@@ -342,6 +342,17 @@ it("rejects footer paint that intersects the message rather than exempting the w
   expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
 });
 
+it("keeps a visible row on a leaving page that Steam excludes from hit testing, until it fades out", () => {
+  const fixture = footerPaintFixture();
+  // Browsers never return a pointer-events: none element, so the next page is hit instead.
+  document.elementsFromPoint = () => [fixture.hit, document.body];
+  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
+  fixture.row.style.pointerEvents = "none";
+  expect(isVisibleStatusBand(fixture.row, true)).toBe(true);
+  fixture.opacities.set(fixture.container, "0");
+  expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
+});
+
 it("rejects a painted child inside an otherwise transparent covering branch", () => {
   const fixture = footerPaintFixture();
   const paint = document.createElement("div");
