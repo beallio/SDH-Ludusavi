@@ -15,3 +15,14 @@ pub(crate) fn parse_start_ticks(stat: &str, expected_pid: i32) -> Option<u64> {
     }
     stat[close + 1..].split_whitespace().nth(19)?.parse().ok()
 }
+
+/// How often the calling thread has gone to sleep, so tests can tell waiting from polling.
+#[cfg(test)]
+pub(crate) fn voluntary_switches() -> i64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) },
+        0
+    );
+    unsafe { usage.assume_init() }.ru_nvcsw
+}

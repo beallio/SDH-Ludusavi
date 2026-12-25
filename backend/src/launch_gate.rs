@@ -3,10 +3,12 @@ use std::{
     io::{self, Read},
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+use crate::operations::PidFd;
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(3);
 const FREEZER_TIMEOUT: Duration = Duration::from_secs(1);
@@ -400,20 +402,7 @@ impl SystemdScopeController {
                 ));
             }
         };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    terminate_command_group(&mut child);
-                    break None;
-                }
-                Err(_) => {
-                    terminate_command_group(&mut child);
-                    break None;
-                }
-            }
-        };
+        let status = wait_for_command(&mut child, deadline);
         let stderr = stderr_reader
             .join()
             .ok()
@@ -816,7 +805,26 @@ fn parse_frozen(events: &str) -> Option<i32> {
     (matches!(value, 0 | 1) && frozen.next().is_none()).then_some(value)
 }
 
-fn terminate_command_group(child: &mut std::process::Child) {
+/// Returns `None` after killing the command if it outlives the deadline.
+fn wait_for_command(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    let pidfd = i32::try_from(child.id()).ok().and_then(PidFd::open);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if !remaining.is_zero() => match &pidfd {
+                Some(pidfd) => pidfd.wait_readable(remaining),
+                None => thread::sleep(Duration::from_millis(10).min(remaining)),
+            },
+            Ok(None) | Err(_) => {
+                terminate_command_group(child);
+                return None;
+            }
+        }
+    }
+}
+
+fn terminate_command_group(child: &mut Child) {
     if let Ok(pid) = i32::try_from(child.id())
         && pid > 1
     {
@@ -861,6 +869,7 @@ mod tests {
     use super::{
         LaunchScopeAcquirer, SteamAppScope, SystemdScopeController, has_children,
         read_process_identity, same_process_identity, thread_group_stopped, validate_scope_parts,
+        wait_for_command,
     };
 
     impl SystemdScopeController {
@@ -903,6 +912,33 @@ mod tests {
         let parts =
             validate_scope_parts(&format!("{prefix}/app-steam-app123-456.scope"), uid).unwrap();
         assert!(controller.resolved_scope_dir(&parts).is_err());
+    }
+
+    #[test]
+    fn command_wait_sleeps_until_exit_and_kills_on_timeout() {
+        let spawn = |seconds: &str| {
+            Command::new("/bin/sleep")
+                .arg(seconds)
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut child = spawn("0.5");
+        let before = crate::procfs::voluntary_switches();
+        let status = wait_for_command(&mut child, Instant::now() + Duration::from_secs(5));
+        let switches = crate::procfs::voluntary_switches() - before;
+        assert!(status.is_some_and(|status| status.success()));
+        // One real wait plus a few fixed-cost sleeps; 10 ms polling needs about 50.
+        assert!(
+            switches <= 15,
+            "{switches} wakeups before the command exited"
+        );
+
+        let mut child = spawn("30");
+        let started = Instant::now();
+        assert!(wait_for_command(&mut child, started + Duration::from_millis(50)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]
