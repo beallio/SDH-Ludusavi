@@ -645,11 +645,10 @@ impl Inner {
     }
 
     fn transition_lock(&self, pid: i32) -> Arc<Mutex<()>> {
-        Arc::clone(
-            lock(&self.transition_locks)
-                .entry(pid)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        let mut locks = lock(&self.transition_locks);
+        // Clones are only made under this map lock, so a count of one means unused.
+        locks.retain(|_, transition| Arc::strong_count(transition) > 1);
+        Arc::clone(locks.entry(pid).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
     fn ensure_watchdog(self: &Arc<Self>) -> io::Result<()> {
@@ -931,6 +930,21 @@ mod tests {
                 shutdown_deadline: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    #[test]
+    fn transition_locks_drop_unused_entries_but_keep_held_ones() {
+        let watchdog = ProcessWatchdog::default();
+        let held = watchdog.inner.transition_lock(100);
+        for pid in 101..=200 {
+            drop(watchdog.inner.transition_lock(pid));
+        }
+        assert!(Arc::ptr_eq(&held, &watchdog.inner.transition_lock(100)));
+        let pids = super::lock(&watchdog.inner.transition_locks)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(pids, [100]);
     }
 
     #[test]
