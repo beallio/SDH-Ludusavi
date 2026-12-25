@@ -20,7 +20,7 @@ vi.mock("react/jsx-dev-runtime", () => ({
 }));
 
 describe("PluginRuntime", () => {
-  describe("ContentLoadCoordinator", () => {
+  describe("contentLoad", () => {
     it("round-trips promises", () => {
       const runtime = createPluginRuntime();
       const initP = Promise.resolve({ is_running: false, name: null, game_name: null, last_result: null, last_error: null });

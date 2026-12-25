@@ -29,6 +29,8 @@ const mocks = vi.hoisted(() => ({
   },
   startupHydration: { dispose: vi.fn(), ready: Promise.resolve() },
   updatePoller: { dispose: vi.fn(), start: vi.fn() },
+  getNativeStatusClasses: vi.fn().mockResolvedValue({}),
+  playSectionClasses: {} as Record<string, string | undefined>,
   log: vi.fn(),
   logUiEvent: vi.fn(),
 }));
@@ -41,7 +43,11 @@ vi.mock("@decky/api", () => ({
   toaster: { toast: vi.fn() },
 }));
 
-vi.mock("@decky/ui", () => ({ showModal: vi.fn() }));
+vi.mock("@decky/ui", () => ({
+  showModal: vi.fn(),
+  playSectionClasses: mocks.playSectionClasses,
+  basicAppDetailsSectionStylerClasses: { PlaySection: "play-section" },
+}));
 vi.mock("react-icons/fa", () => ({ FaExclamationTriangle: () => null }));
 vi.mock("react/jsx-runtime", () => ({ jsx: vi.fn(), jsxs: vi.fn(), Fragment: Symbol("Fragment") }));
 
@@ -52,7 +58,7 @@ vi.mock("./api/ludusaviRpc", () => ({
   checkGameStartCall: vi.fn(),
   consumeThemeRefreshNeededCall: vi.fn().mockResolvedValue(false),
   getGameHistoryCall: vi.fn(),
-  getNativeStatusClassesCall: vi.fn().mockResolvedValue({}),
+  getNativeStatusClassesCall: mocks.getNativeStatusClasses,
   getSettings: vi.fn(),
   getSyncthingActivityCall: vi.fn(),
   getUpdateCheckContextCall: vi.fn(),
@@ -108,6 +114,36 @@ async function loadPlugin(): Promise<PluginDefinition> {
   }
   return pluginFactory();
 }
+
+describe("native status class lookup", () => {
+  beforeEach(() => {
+    mocks.getNativeStatusClasses.mockClear();
+    Object.assign(mocks.playSectionClasses, {
+      CloudStatusRow: "row", CloudStatusIcon: "icon", CloudIconSVG: "svg", CloudStatusLabel: "label",
+      CloudSyncProblem: "problem", CloudSynching: "syncing", CloudStatusUploading: "uploading",
+    });
+    vi.stubGlobal("document", {
+      createElement: () => ({ textContent: "", parentNode: null }),
+      head: { appendChild: vi.fn() },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("skips the backend when Steam supplies every class", async () => {
+    await loadPlugin();
+    expect(mocks.getNativeStatusClasses).not.toHaveBeenCalled();
+  });
+
+  it("asks the backend when one class is missing, even where semantic fallbacks exist", async () => {
+    vi.stubGlobal("__DECKY_ESM__", new Map());
+    mocks.playSectionClasses.CloudStatusUploading = undefined;
+    await loadPlugin();
+    expect(mocks.getNativeStatusClasses).toHaveBeenCalledOnce();
+  });
+});
 
 describe("plugin dismount", () => {
   let head: HeadFake;
