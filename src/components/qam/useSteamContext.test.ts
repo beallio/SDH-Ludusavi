@@ -12,7 +12,6 @@ vi.mock("react", () => ({
 }));
 
 vi.mock("../../utils/steam", () => ({
-  captureSteamUiGameContext: vi.fn(),
   findGameForRunningSession: vi.fn(),
   getPreferredSteamGameSession: vi.fn(),
   logCurrentGameNoMatch: vi.fn(),
