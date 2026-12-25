@@ -1,12 +1,17 @@
-import { createContentLoadCoordinator } from "./contentLoadCoordinator";
 import { createAutoSyncStatusSurface } from "../surfaces/autoSyncStatusSurface";
 import { createAutoSyncStatusBrowserView, type AutoSyncStatusBrowserViewApi } from "../surfaces/autoSyncStatusBrowserView";
 import { createSettingsMutationRuntime, type SettingsMutationRuntime } from "../settings/settingsMutationRuntime";
 import { createGameDetailsStatusSurface, type GameDetailsStatusSurface } from "../surfaces/gameDetailsStatus";
 import type { LudusaviStateStore } from "../state/ludusaviState";
+import type { OperationStatus } from "../types";
+
+type ContentLoad = {
+  initPromise: Promise<OperationStatus> | null;
+  metadataPromise: Promise<void> | null;
+};
 
 export type PluginRuntimeOverrides = {
-  contentLoad?: ReturnType<typeof createContentLoadCoordinator>;
+  contentLoad?: ContentLoad;
   settings?: SettingsMutationRuntime;
   statusSurface?: ReturnType<typeof createAutoSyncStatusSurface>;
   statusView?: AutoSyncStatusBrowserViewApi;
@@ -17,7 +22,7 @@ export type PluginRuntime = Readonly<{
   settings: SettingsMutationRuntime;
   statusSurface: ReturnType<typeof createAutoSyncStatusSurface>;
   statusView: AutoSyncStatusBrowserViewApi;
-  contentLoad: ReturnType<typeof createContentLoadCoordinator>;
+  contentLoad: ContentLoad;
   detailsSurface: GameDetailsStatusSurface | null;
   dispose(): void;
 }>;
@@ -30,7 +35,7 @@ export function createPluginRuntime(
 ): PluginRuntime {
   const store = isLudusaviStateStore(storeOrOverrides) ? storeOrOverrides : undefined;
   const overrides = store ? maybeOverrides : storeOrOverrides as PluginRuntimeOverrides | undefined;
-  const contentLoad = overrides?.contentLoad ?? createContentLoadCoordinator();
+  const contentLoad = overrides?.contentLoad ?? { initPromise: null, metadataPromise: null };
   const statusView = overrides?.statusView ?? createAutoSyncStatusBrowserView();
   const statusSurface = overrides?.statusSurface ?? createAutoSyncStatusSurface(statusView, store);
   const settings = overrides?.settings ?? createSettingsMutationRuntime();

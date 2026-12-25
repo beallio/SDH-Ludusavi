@@ -130,29 +130,41 @@ export function ensureStatusRowFallbackStyles(doc: Document | null | undefined):
   doc.head.appendChild(style);
 }
 
-export function getNativeGameDetailsStatusClasses(): NativeGameDetailsStatusClasses | null {
+function steamClasses(): Record<keyof NativeGameDetailsStatusClasses, string | undefined> {
   const play = playSectionClasses as Record<string, string | undefined> | undefined;
   const basic = basicAppDetailsSectionStylerClasses as Record<string, string | undefined> | undefined;
+  return {
+    row: validClass(play?.CloudStatusRow),
+    icon: validClass(play?.CloudStatusIcon),
+    iconSvg: validClass(play?.CloudIconSVG),
+    label: validClass(play?.CloudStatusLabel),
+    problem: validClass(play?.CloudSyncProblem),
+    syncing: validClass(play?.CloudSynching),
+    activeValue: validClass(play?.CloudStatusUploading),
+    playSection: validClass(basic?.PlaySection),
+  };
+}
+
+/** True when Steam supplies every class, so the backend's translation file is not needed. */
+export function hasAllSteamStatusClasses(): boolean {
+  return Object.values(steamClasses()).every(Boolean);
+}
+
+export function getNativeGameDetailsStatusClasses(): NativeGameDetailsStatusClasses | null {
+  const steam = steamClasses();
   const allowFallback = isViteRuntime() || translatedClasses !== null;
 
-  const pick = (
-    nativeValue: string | undefined,
-    translatedValue: string | undefined,
-    fallbackValue: string,
-  ): string | undefined => {
-    const resolved = validClass(nativeValue) ?? translatedValue;
-    if (resolved) return resolved;
-    return allowFallback ? fallbackValue : undefined;
-  };
+  const pick = (key: keyof NativeGameDetailsStatusClasses): string | undefined =>
+    steam[key] ?? translatedClasses?.[key] ?? (allowFallback ? FALLBACK_CLASSES[key] : undefined);
 
-  const row = pick(play?.CloudStatusRow, translatedClasses?.row, FALLBACK_CLASSES.row);
-  const icon = pick(play?.CloudStatusIcon, translatedClasses?.icon, FALLBACK_CLASSES.icon);
-  const iconSvg = pick(play?.CloudIconSVG, translatedClasses?.iconSvg, FALLBACK_CLASSES.iconSvg);
-  const label = pick(play?.CloudStatusLabel, translatedClasses?.label, FALLBACK_CLASSES.label);
-  const problem = pick(play?.CloudSyncProblem, translatedClasses?.problem, FALLBACK_CLASSES.problem);
-  const syncing = pick(play?.CloudSynching, translatedClasses?.syncing, FALLBACK_CLASSES.syncing);
-  const activeValue = pick(play?.CloudStatusUploading, translatedClasses?.activeValue, FALLBACK_CLASSES.activeValue);
-  const playSection = pick(basic?.PlaySection, translatedClasses?.playSection, FALLBACK_CLASSES.playSection);
+  const row = pick("row");
+  const icon = pick("icon");
+  const iconSvg = pick("iconSvg");
+  const label = pick("label");
+  const problem = pick("problem");
+  const syncing = pick("syncing");
+  const activeValue = pick("activeValue");
+  const playSection = pick("playSection");
 
   if (!row || !icon || !iconSvg || !label || !problem || !syncing || !activeValue || !playSection) return null;
   if (cachedClasses?.row === row && cachedClasses.icon === icon && cachedClasses.iconSvg === iconSvg
