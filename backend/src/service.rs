@@ -311,10 +311,9 @@ impl BackendService {
                 };
                 let game_name = optional_string(1, "game_name")?;
                 let app_id = optional_string(2, "app_id")?;
-                let backup_path = self.operations.get_backup_path().ok().flatten();
-                Ok(self
-                    .syncthing
-                    .start_watch(phase, game_name, app_id, backup_path.as_deref()))
+                Ok(self.syncthing.start_watch(phase, game_name, app_id, || {
+                    self.operations.get_backup_path().ok().flatten()
+                }))
             }
             "get_syncthing_activity" => {
                 expect_args(method, args, 1)?;

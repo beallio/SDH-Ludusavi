@@ -2319,6 +2319,48 @@ def test_syncthing_watch_start_classifies_configuration_and_peer_failures(
 
 
 @pytest.mark.contract_syncthing
+def test_syncthing_watch_looks_up_backup_path_only_when_needed(backend: ContractHarness) -> None:
+    config = backend.config_dir / "config.yaml"
+
+    def start() -> tuple[dict[str, Any], int]:
+        first_record = len(backend.fake_processes())
+        result = rpc(backend, "start_syncthing_activity_watch", "pre_game", GAME, APP_ID)
+        lookups = sum(
+            record["command_args"][:2] == ["config", "show"]
+            for record in backend.fake_processes()[first_record:]
+        )
+        return result, lookups
+
+    result, lookups = start()
+    assert (result["reason"], lookups) == ("not_configured", 0)
+
+    with _syncthing(backend):
+        backend.set_scenario(
+            {"flatpak": {"responses": {"config_show": {"exit_code": 23, "stderr": "failed"}}}}
+        )
+        result, lookups = start()
+        assert (result["reason"], lookups) == ("backup_path_unavailable", 1)
+
+        backend.set_scenario({})
+        result, lookups = start()
+        assert (result["status"], lookups) == ("watching", 1), "a failed lookup must be retried"
+        result, lookups = start()
+        assert (result["status"], lookups) == ("watching", 0)
+
+        backend.set_scenario(
+            {
+                "flatpak": {
+                    "responses": {"config_show": {"json": {"backup": {"path": "/unshared/backup"}}}}
+                }
+            }
+        )
+        modified = config.stat().st_mtime_ns + 1_000_000_000
+        os.utime(config, ns=(modified, modified))
+        result, lookups = start()
+        assert (result["reason"], lookups) == ("folder_not_found", 1)
+
+
+@pytest.mark.contract_syncthing
 @pytest.mark.contract_theme
 def test_syncthing_watch_redacts_device_ids_and_uninstall_is_scoped(
     backend: ContractHarness,
