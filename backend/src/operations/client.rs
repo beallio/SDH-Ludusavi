@@ -68,6 +68,8 @@ pub(super) struct LudusaviClient {
     pub(super) native_config: PathBuf,
     pub(super) execution_failed: AtomicBool,
     pub(super) config_path: Mutex<Option<PathBuf>>,
+    /// Last configured backup path, with the `config.yaml` time it was read at.
+    pub(super) backup_path: Mutex<Option<(SystemTime, Option<String>)>>,
     pub(super) version: Mutex<Option<String>>,
 }
 
@@ -126,6 +128,7 @@ impl LudusaviClient {
             native_config: paths.native_config.clone(),
             execution_failed: AtomicBool::new(false),
             config_path: Mutex::new(None),
+            backup_path: Mutex::new(None),
             version: Mutex::new(Some(version.trim().to_owned())),
         };
         if let Err(error) = super::migration::migrate(paths, |config| {
@@ -351,6 +354,27 @@ impl LudusaviClient {
             .as_ref()
             .cloned()
             .ok_or_else(|| "Ludusavi config path discovery returned no path".to_owned())
+    }
+
+    pub(super) fn backup_path(&self) -> Result<Option<String>, String> {
+        // Read the time first, so an edit during the lookup makes the next call look again.
+        let modified = fs::metadata(self.native_config.join("config.yaml"))
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let mut cached = lock(&self.backup_path);
+        if let Some((time, path)) = cached.as_ref()
+            && Some(*time) == modified
+        {
+            return Ok(path.clone());
+        }
+        let output = self.json(&["config".to_owned(), "show".to_owned()], BACKUPS_TIMEOUT)?;
+        let path = output
+            .pointer("/backup/path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty() && *path != "unknown")
+            .map(str::to_owned);
+        *cached = modified.map(|time| (time, path.clone()));
+        Ok(path)
     }
 
     pub(super) fn config_marker_snapshot(&self) -> Result<ConfigMarkerSnapshot, String> {
@@ -618,6 +642,7 @@ mod tests {
             native_config: PathBuf::from("/contract-native/ludusavi"),
             execution_failed: AtomicBool::new(false),
             config_path: Mutex::new(None),
+            backup_path: Mutex::new(None),
             version: Mutex::new(None),
         };
 
@@ -1194,6 +1219,7 @@ mod tests {
             },
             native_config: original.clone(),
             config_path: std::sync::Mutex::new(None),
+            backup_path: std::sync::Mutex::new(None),
             version: std::sync::Mutex::new(None),
             execution_failed: AtomicBool::new(false),
         };

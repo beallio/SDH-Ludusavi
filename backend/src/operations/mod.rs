@@ -435,14 +435,7 @@ impl LudusaviOperations {
         Ok(Value::Object(versions))
     }
     pub fn get_backup_path(&self) -> Result<Option<String>, String> {
-        let output = self
-            .client()?
-            .json(&["config".to_owned(), "show".to_owned()], BACKUPS_TIMEOUT)?;
-        Ok(output
-            .pointer("/backup/path")
-            .and_then(Value::as_str)
-            .filter(|path| !path.trim().is_empty() && *path != "unknown")
-            .map(str::to_owned))
+        self.client()?.backup_path()
     }
 
     pub fn get_ludusavi_command(&self) -> Value {
@@ -1350,6 +1343,7 @@ pub(crate) mod test_support {
                 },
                 native_config: self.paths.native_config.clone(),
                 config_path: Mutex::new(None),
+                backup_path: Mutex::new(None),
                 execution_failed: AtomicBool::new(false),
                 version: Mutex::new(None),
             }));
@@ -1365,6 +1359,7 @@ pub(crate) mod test_support {
                 },
                 native_config: self.paths.native_config.clone(),
                 config_path: Mutex::new(None),
+                backup_path: Mutex::new(None),
                 execution_failed: AtomicBool::new(false),
                 version: Mutex::new(None),
             }));
@@ -1618,6 +1613,7 @@ mod tests {
             },
             native_config: operations.paths.native_config.clone(),
             config_path: std::sync::Mutex::new(None),
+            backup_path: std::sync::Mutex::new(None),
             version: std::sync::Mutex::new(None),
             execution_failed: AtomicBool::new(false),
         }));
@@ -1666,6 +1662,7 @@ mod tests {
             },
             native_config: operations.paths.native_config.clone(),
             config_path: std::sync::Mutex::new(None),
+            backup_path: std::sync::Mutex::new(None),
             version: std::sync::Mutex::new(None),
             execution_failed: AtomicBool::new(false),
         }));

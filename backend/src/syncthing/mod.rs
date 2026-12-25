@@ -173,7 +173,7 @@ impl SyncthingWatchManager {
         phase: &str,
         game_name: Option<&str>,
         app_id: Option<&str>,
-        backup_path: Option<&str>,
+        backup_path: impl FnOnce() -> Option<String>,
     ) -> Value {
         {
             let mut state = lock(&self.state);
@@ -183,11 +183,6 @@ impl SyncthingWatchManager {
             state.starts += 1;
         }
         let _start = StartGuard(self);
-        let Some(backup_path) =
-            backup_path.filter(|path| !path.trim().is_empty() && *path != "unknown")
-        else {
-            return json!({"status":"skipped","reason":"backup_path_unavailable","message":"Ludusavi backupPath is not configured."});
-        };
         let (url, key) = match resolve_api_credentials() {
             Ok(credentials) => credentials,
             Err(error) if error == "No Syncthing configuration found." => {
@@ -196,6 +191,10 @@ impl SyncthingWatchManager {
             Err(_) => {
                 return json!({"status":"skipped","reason":"api_unavailable","message":"Syncthing API credentials are unavailable."});
             }
+        };
+        // This can start Ludusavi, so only do it when Syncthing is configured.
+        let Some(backup_path) = backup_path() else {
+            return json!({"status":"skipped","reason":"backup_path_unavailable","message":"Ludusavi backupPath is not configured."});
         };
         let api = match SyncthingApi::new(&url, &key) {
             Ok(api) => api,
@@ -210,7 +209,7 @@ impl SyncthingWatchManager {
                 return json!({"status":"skipped","reason":"api_unavailable","message":"Syncthing system status query failed."});
             }
         };
-        let folder = match resolve_folder(&api, backup_path, &local_id) {
+        let folder = match resolve_folder(&api, &backup_path, &local_id) {
             Ok(folder) => folder,
             Err(error) if error.starts_with("No configured Syncthing folder contains path") => {
                 return json!({"status":"skipped","reason":"folder_not_found","message":error});
