@@ -83,19 +83,11 @@ export function useSteamContext({
         "info",
       );
       pendingCurrentGameSelection.current = true;
-      const resetDelays = [50, 150, 350];
-      resetQuickAccessScroll(qamContentRef.current);
-      resetDelays.forEach((delay) => {
-        window.setTimeout(
-          () => resetQuickAccessScroll(qamContentRef.current, `qam_open_retry_${delay}`),
-          delay
-        );
-      });
     } else if (!isQuickAccessVisible && wasQuickAccessVisible.current) {
       logUiEvent("qam_closed", { selected_game: selectedGame || null }, "info");
     }
     wasQuickAccessVisible.current = isQuickAccessVisible;
-  }, [isQuickAccessVisible, games.length, selectedGame, settingsLoaded, qamContentRef]);
+  }, [isQuickAccessVisible, games.length, selectedGame, settingsLoaded]);
 
   useEffect(() => {
     const explicitSelectionPending = isExplicitSelectionPending();
@@ -121,4 +113,18 @@ export function useSteamContext({
   }, [gameAliases, games, isQuickAccessVisible, operationInProgress, setDisplayedGame,
     resolveQamOpenSelection, isExplicitSelectionPending, onExplicitSelectionConsumed
   ]);
+
+  // Separate from the open effect: that one reruns when opening selects a game,
+  // and its cleanup would cancel these retries.
+  useEffect(() => {
+    if (!isQuickAccessVisible) return;
+    const cancelFrames = [resetQuickAccessScroll(qamContentRef.current)];
+    const timers = [50, 150, 350].map((delay) => window.setTimeout(() => {
+      cancelFrames.push(resetQuickAccessScroll(qamContentRef.current, `qam_open_retry_${delay}`));
+    }, delay));
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      cancelFrames.forEach((cancel) => cancel());
+    };
+  }, [isQuickAccessVisible, qamContentRef]);
 }

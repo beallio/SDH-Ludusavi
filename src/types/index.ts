@@ -183,7 +183,7 @@ export type AppLifetimeNotification = {
 export type RunningSession = {
   appID: string;
   name: string;
-  source?: "focused" | "route" | "cached" | "running";
+  source?: "focused" | "route" | "running";
 };
 
 export type RpcStatus = {

@@ -40,7 +40,6 @@ import type {
 import { log, logUiEvent } from "../../utils/logging";
 import {
   getInstalledAppIdsString,
-  startBoundedSteamUiGameContextCapture,
 } from "../../utils/steam";
 import { AutoSyncSettingsSection } from "./AutoSyncSettingsSection";
 import { GameSettingsSection } from "./GameSettingsSection";
@@ -233,14 +232,6 @@ export function LudusaviContent({
     runtime.settings.syncLastQueuedSelectedGame(selectedGame);
   }, [selectedGame, runtime.settings]);
 
-
-  useEffect(() => {
-    if (isQuickAccessVisible) {
-      return;
-    }
-
-    return startBoundedSteamUiGameContextCapture();
-  }, [isQuickAccessVisible]);
 
 
   const applyCachedRefreshResult = (preferredGame?: string, allowSteamContextSelection = false): boolean => {
