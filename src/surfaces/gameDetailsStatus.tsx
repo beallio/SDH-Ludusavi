@@ -507,7 +507,7 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
       // Ignore those synchronous measurement writes in the existing observer.
       const nextVisible = isVisibleStatusBand(element, fullyIntersecting)
         && isStatusLabelFullyVisible(element);
-      setVisible(nextVisible);
+      setVisible(nextVisible || isPageFading(element));
     };
     const schedule = () => {
       if (frame !== null) return;
@@ -552,6 +552,17 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
   }, [element]);
   useLayoutEffect(() => { scheduleVisibilityCheck.current?.(); }, [label]);
   return visible;
+}
+
+// Steam fades a whole game page in. Until that ends, the row cannot be judged, so it
+// keeps the status and appears with its page. The transition's end event rechecks it.
+function isPageFading(element: Element): boolean {
+  for (let page = element.parentElement; page; page = page.parentElement) {
+    const fading = page.getAnimations?.().some((animation) =>
+      "transitionProperty" in animation && animation.transitionProperty === "opacity" && animation.playState === "running");
+    if (fading) return true;
+  }
+  return false;
 }
 
 export function isStatusLabelFullyVisible(element: HTMLDivElement): boolean {
