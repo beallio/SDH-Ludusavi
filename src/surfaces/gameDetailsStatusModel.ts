@@ -1,4 +1,4 @@
-import { autoSyncStatusForTerminalResult, autoSyncStatusText } from "./autoSyncStatusRenderer";
+import { autoSyncStatusForTerminalResult, autoSyncStatusText, isProblemStatus } from "./autoSyncStatusRenderer";
 import type { LudusaviStateSnapshot } from "../state/ludusaviState";
 import type { AutoSyncStatusFact, AutoSyncStatusKind, SteamCloudEligibility } from "../types";
 
@@ -43,10 +43,10 @@ export function selectGameDetailsStatus(input: GameDetailsStatusSelectorInput): 
   const { snapshot, appID, canonicalGameName, eligibility } = input;
   if (eligibility !== "eligible") return hidden(eligibility);
   if (snapshot.trackingReadiness === "failed") {
-    return model(eligibility, "unavailable", null, "Unable to sync", "Ludusavi could not load tracking data.");
+    return model(eligibility, "unavailable", "error", "Unable to sync", "Ludusavi could not load tracking data.");
   }
   if (snapshot.trackingReadiness === "cold" || snapshot.settings === null || snapshot.games === null) {
-    return model(eligibility, "loading", null, "Checking...", "Ludusavi is loading save status.");
+    return { ...model(eligibility, "loading", "checking", "Checking...", "Ludusavi is loading save status."), active: true };
   }
   if (!canonicalGameName) return model(eligibility, "not_tracked", null, "Not tracked", "Ludusavi does not track this game.");
   const game = snapshot.games.find((candidate) => candidate.name === canonicalGameName);
@@ -275,7 +275,7 @@ function syncDetail(
 
 function toneForStatus(status: AutoSyncStatusKind | null): GameDetailsStatusViewModel["tone"] {
   if (status === "error") return "error";
-  if (["conflict", "conflict_unresolved", "game_sync_disabled", "syncthing_upload_incomplete", "syncthing_unavailable", "syncthing_folder_not_found", "syncthing_no_peers"].includes(status ?? "")) return "warning";
+  if (status && isProblemStatus(status)) return "warning";
   if (status === "has_backup" || status === "syncthing_complete") return "success";
   return "info";
 }

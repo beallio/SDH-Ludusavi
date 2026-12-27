@@ -340,8 +340,10 @@ deferred Cloud component and plugin row share a React Fragment, not DOM wrappers
 owns visual presentation, including pseudo-element dividers. The plugin adds no inline
 fonts, colors, sizes, spacing, or divider elements. Steam's default row is 30 pixels high;
 themes may change its dimensions, placement, or visibility through native selectors.
-Warning and error states use the native problem class, and active states use the native
-pulse and blue value classes. The native-only status glyphs are static, use inherited
+Warning and error states, including a failed tracking load, use the native problem class
+and never pulse. `Disabled` is a user choice and uses the normal row. Running work, including
+checking and the initial tracking load, uses the native pulse. Only backup, restore, and
+Syncthing transfers also use the blue value class. The native-only status glyphs are static, use inherited
 `currentColor` and transparent negative space, and carry no fixed canvas size, strip background,
 or strip animation. They keep the local, remote, completed, warning, error, and disabled states
 distinct without changing the BrowserView glyphs. Missing class capabilities leave the native
@@ -411,8 +413,9 @@ restore, and conflict work always use the strip.
 
 The post-game fallback uses the same static 16-pixel native glyphs, 12-pixel bold
 Motiva Sans text, 22-pixel line height, 0.5-pixel tracking, and two-pixel horizontal
-side dividers as the native row. Its muted `Ludusavi:` prefix remains gray; only an
-active status value turns blue. Idle and problem icons inherit native gray. Busy
+side dividers as the native row; problem states omit the dividers. Its muted `Ludusavi:`
+prefix remains gray; only a backup, restore, or Syncthing transfer value turns blue. Idle and
+problem icons inherit native gray. Busy
 icons use the native 1.5-second gray-to-dark-gray-to-gray pulse, not a spinning ring
 or animated arrow fill. The same-app native row's current background is sampled
 from its owner document when a post-game document is prepared; absent rows use a
@@ -440,7 +443,7 @@ and upload, download, and remote warnings retain clear directional or cross mark
 Local checking uses a magnifier. Local backup and restore use filled circular badges
 with transparent up/down arrows rather than a crowded ring plus arrow. Disabled
 uses a circle with a diagonal slash. These drawings keep inherited `currentColor`,
-transparent negative space, the existing native pulse and blue active text, and the
+transparent negative space, the existing native pulse and blue transfer text, and the
 unchanged status meanings. Busy transitions retain their native animation phase;
 terminal states stop the pulse. The icon slot and bar placement do not change.
 
@@ -493,15 +496,15 @@ remains unchanged.
 shadow, and `Custom` injects the user-selected background, text, icon, and inset outline
 colors. The four color pickers are visible only when Custom is selected and their alpha channels control
 transparency. A separate `Outline Width` slider provides Off, Thin, Medium, and Thick;
-CSS Loader shows it in all three modes, but only Custom reads its CSS variable. Active
-Ludusavi text/icon styling, native Steam Cloud transfer colors/pulse, and both
+CSS Loader shows it in all three modes, but only Custom reads its CSS variable. Ludusavi
+transfer text and pulsing icons, native Steam Cloud transfer colors/pulse, and both
 implementations' problem rows retain their own visual state. Accepted post-game native labels use
 the canonical full status text; compact inventory, durable-history, and non-post-game labels and
 all accessible descriptions retain their existing meanings.
 
 The theme targets Steam's Cloud-status CSS module selectors, translated by CSS Loader
 for the current Steam client, plus stable `data-sdh-ludusavi-*` attributes on the
-plugin's row, label, and icon. The row also exposes tone and active state to keep
+plugin's row, label, and icon. The row also exposes tone, pulsing, and transferring state to keep
 problem and running states distinct. Apart from the empty-panel spacer and artwork
 reservation, the theme never changes status-row dimensions, placement, visibility,
 focus, or hit testing: those properties participate in details-row ownership and

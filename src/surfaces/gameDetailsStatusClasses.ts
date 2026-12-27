@@ -65,7 +65,7 @@ const FALLBACK_STATUS_CSS = `
   0%, 100% { color: #dcdedf; }
   50% { color: #3d4450; }
 }
-:where([data-sdh-ludusavi-status-row="true"][data-sdh-ludusavi-active="true"] [data-sdh-ludusavi-status-icon="true"]) {
+:where([data-sdh-ludusavi-pulsing="true"] [data-sdh-ludusavi-status-icon="true"]) {
   animation: sdh-ludusavi-native-syncing 1.5s infinite;
 }
 :where([data-sdh-ludusavi-status-label="true"]) {
@@ -77,7 +77,7 @@ const FALLBACK_STATUS_CSS = `
   font-weight: 700;
   color: rgba(255, 255, 255, 0.7);
 }
-:where([data-sdh-ludusavi-status-row="true"][data-sdh-ludusavi-active="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]) [data-sdh-ludusavi-status-label="true"] > span) {
+:where([data-sdh-ludusavi-transferring="true"] [data-sdh-ludusavi-status-label="true"] > span) {
   color: #1a9fff;
 }
 `;
@@ -120,11 +120,14 @@ export function setTranslatedGameDetailsStatusClasses(
 }
 
 export function ensureStatusRowFallbackStyles(doc: Document | null | undefined): void {
-  if (!doc?.head || doc.getElementById(FALLBACK_STYLE_ID)) return;
-  const style = doc.createElement("style");
+  if (!doc?.head) return;
+  const existing = doc.getElementById(FALLBACK_STYLE_ID);
+  // A plugin update without a Steam restart leaves the older version's rules behind.
+  if (existing?.textContent === FALLBACK_STATUS_CSS) return;
+  const style = existing ?? doc.createElement("style");
   style.id = FALLBACK_STYLE_ID;
   style.textContent = FALLBACK_STATUS_CSS;
-  doc.head.appendChild(style);
+  if (!existing) doc.head.appendChild(style);
 }
 
 function steamClasses(): Record<keyof NativeGameDetailsStatusClasses, string | undefined> {

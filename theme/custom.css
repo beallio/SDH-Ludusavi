@@ -10,9 +10,9 @@
 
 .appdetailsplaysection_CloudStatusRow_QvHky:not(.appdetailsplaysection_CloudSyncProblem_2bzio)
   .appdetailsplaysection_CloudStatusLabel_fUTbl,
-[data-sdh-ludusavi-status-row="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]):not([data-sdh-ludusavi-active="true"])
+[data-sdh-ludusavi-status-row="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]):not([data-sdh-ludusavi-transferring="true"])
   [data-sdh-ludusavi-status-label="true"],
-[data-sdh-ludusavi-status-row="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]):not([data-sdh-ludusavi-active="true"])
+[data-sdh-ludusavi-status-row="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]):not([data-sdh-ludusavi-transferring="true"])
   [data-sdh-ludusavi-status-label="true"] span {
   color: var(--sdh-status-text, #dcdedf) !important;
 }
@@ -21,7 +21,7 @@
   .appdetailsplaysection_CloudStatusIcon_1Prjv:not(.appdetailsplaysection_CloudSynching_1swfo),
 .appdetailsplaysection_CloudStatusRow_QvHky:not(.appdetailsplaysection_CloudSyncProblem_2bzio)
   .appdetailsplaysection_CloudStatusIcon_1Prjv:not(.appdetailsplaysection_CloudSynching_1swfo) svg,
-[data-sdh-ludusavi-status-row="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]):not([data-sdh-ludusavi-active="true"])
+[data-sdh-ludusavi-status-row="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]):not([data-sdh-ludusavi-pulsing="true"])
   [data-sdh-ludusavi-status-icon="true"] {
   color: var(--sdh-status-icon, #dcdedf) !important;
 }

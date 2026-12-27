@@ -36,6 +36,22 @@ describe("Auto-sync status presentation policy", () => {
     }
   });
 
+  it.each([
+    { status: "checking", valueColor: "inherit", lines: true },
+    { status: "backing_up", valueColor: "#1a9fff", lines: true },
+    { status: "game_sync_disabled", valueColor: "inherit", lines: true },
+    { status: "conflict", valueColor: "inherit", lines: false },
+    { status: "error", valueColor: "inherit", lines: false },
+    { status: "syncthing_unavailable", valueColor: "inherit", lines: false },
+  ] as const)("styles the post-game $status strip like Steam's Cloud row", ({ status, valueColor, lines }) => {
+    const html = renderAutoSyncStatusHtml(
+      { status, visible: true, source: "lifecycle_exit", lifecycle: "lifecycle_exit" },
+      { fontDataUrl: null, backgroundColor: "transparent" },
+    );
+    expect(html).toContain(`.post-game-value { color: ${valueColor}; }`);
+    expect(html.includes(".bar::before, .bar::after {")).toBe(lines);
+  });
+
   it("auto-hides the per-game disabled notice", () => {
     expect(shouldAutoHideStatus("game_sync_disabled")).toBe(true);
   });
