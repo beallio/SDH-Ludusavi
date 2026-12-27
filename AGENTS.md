@@ -451,6 +451,12 @@ Development Releases:
 - Run `./scripts/request_dev_release.sh <base_version> [commit]` to trigger a dev release via workflow dispatch.
 - This creates prereleases versioned as `vX.Y.Z-dev.SHORTSHA`.
 
+## GitHub Issue Closing & PR Hygiene
+
+- **Carry `Closes #N` into `dev -> main` PRs:** GitHub only auto-closes issues via `Closes #N` / `Fixes #N` when a PR is merged directly into the repository's default branch (`main`). PRs merged into `dev` do **not** auto-close issues. Before opening a `dev -> main` release PR, collect every issue closed by PRs merged into `dev` since `main` and include explicit `Closes #N` lines in the `dev -> main` PR description.
+- **Verify issue closure after merging to `main`:** Immediately after merging a `dev -> main` PR, run `gh issue list --state open` and confirm every issue shipped in that release actually closed; manually close any stragglers with `--reason completed` and a link to the release/PR.
+- **Preserve fork PRs:** Never close an external contributor's fork PR unless explicitly requested; GitHub cannot reopen a closed cross-repo PR if the contributor's fork is detached or deleted.
+
 ---
 
 # 15. Progress Reporting

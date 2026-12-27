@@ -340,8 +340,10 @@ deferred Cloud component and plugin row share a React Fragment, not DOM wrappers
 owns visual presentation, including pseudo-element dividers. The plugin adds no inline
 fonts, colors, sizes, spacing, or divider elements. Steam's default row is 30 pixels high;
 themes may change its dimensions, placement, or visibility through native selectors.
-Warning and error states use the native problem class, and active states use the native
-pulse and blue value classes. The native-only status glyphs are static, use inherited
+Warning and error states, including a failed tracking load, use the native problem class
+and never pulse. `Disabled` is a user choice and uses the normal row. Running work, including
+checking and the initial tracking load, uses the native pulse. Only backup, restore, and
+Syncthing transfers also use the blue value class. The native-only status glyphs are static, use inherited
 `currentColor` and transparent negative space, and carry no fixed canvas size, strip background,
 or strip animation. They keep the local, remote, completed, warning, error, and disabled states
 distinct without changing the BrowserView glyphs. Missing class capabilities leave the native
@@ -355,23 +357,32 @@ slot, and artwork observers share a mutation-batch guard so these measurements d
 cause an observer feedback loop.
 
 For a complete plugin-owned message, a foreign hit-test result is not by itself
-proof of visual obstruction. The native row can own presentation when conservative
-owner-document paint measurement proves that the full text-node Range rectangles
-and SVG canvas are clear. Transparent interaction containers are inspected together
-with their overflowing descendants and overlay siblings up to the document body.
-Actual background, border, text, image, native/replaced, and generated paint over
-any message part rejects ownership, including paint with `pointer-events: none`.
-Contained border images and generated paint clipped on both axes can be excluded
-only when their known paint box lies outside the message. Unknown or potentially
-spilling effects remain conservative, and active foreign paint animations do not
-establish a clear message until they settle. Unsupported or empty message geometry
-also yields to the fallback. There is no footer-class or theme-name exemption.
+proof of visual obstruction. When `elementsFromPoint` hits only transparent, unpainted
+wrappers above the icon and label bounding points, the native row retains ownership;
+any visible painted, bordered, filtered, shadowed, replaced, or text element stacked
+above the icon or label rejects ownership. Visibility observers and document paint
+listeners attach only while a same-game `lifecycle_exit` status is active, and the
+native slot observer watches direct status-slot siblings rather than deep Activity
+descendants. When exit status starts, the row's first check uses its current viewport
+geometry, so a visible row takes ownership without waiting for an intersection callback
+or painting a transparent frame. There is no footer-class or theme-name exemption.
+Steam sets `pointer-events: none` on a game page that is leaving, which removes the row
+from hit testing. The hit test is skipped in that state, so the row keeps ownership until
+the page fades out and the fallback strip does not flash.
+Steam also fades a new game page in with an opacity transition. While a page ancestor runs
+that transition, the row takes ownership and appears together with its page. The end of the
+transition rechecks the row, so the strip still takes over when the row is hidden or covered.
+
+The fallback stylesheet must repeat Steam's own icon and label rules, not add to them: it is
+also present when Steam supplies the native classes. The icon is 16 pixels with 8 pixels on
+each side and a 4 pixel bottom margin, like the Steam Cloud row.
 
 The existing row intersection, theme visibility, ancestor clipping, and full-label
 overflow guards remain in force. Footer and overlay body mutations plus external
-transition/animation start, end, and cancel events recheck availability through the
-existing coalesced frame scheduler. Paint measurement does not move the row, change
-artwork allocation, alter active observations, or call a status hide/settlement path.
+transition/animation start, end, and cancel events recheck availability while exit
+status is active through the coalesced frame scheduler. Paint measurement does not move
+the row, change artwork allocation, alter active observations, or call a status
+hide/settlement path.
 Startup protection and native Steam Cloud controls remain unchanged.
 
 
@@ -402,8 +413,9 @@ restore, and conflict work always use the strip.
 
 The post-game fallback uses the same static 16-pixel native glyphs, 12-pixel bold
 Motiva Sans text, 22-pixel line height, 0.5-pixel tracking, and two-pixel horizontal
-side dividers as the native row. Its muted `Ludusavi:` prefix remains gray; only an
-active status value turns blue. Idle and problem icons inherit native gray. Busy
+side dividers as the native row; problem states omit the dividers. Its muted `Ludusavi:`
+prefix remains gray; only a backup, restore, or Syncthing transfer value turns blue. Idle and
+problem icons inherit native gray. Busy
 icons use the native 1.5-second gray-to-dark-gray-to-gray pulse, not a spinning ring
 or animated arrow fill. The same-app native row's current background is sampled
 from its owner document when a post-game document is prepared; absent rows use a
@@ -431,7 +443,7 @@ and upload, download, and remote warnings retain clear directional or cross mark
 Local checking uses a magnifier. Local backup and restore use filled circular badges
 with transparent up/down arrows rather than a crowded ring plus arrow. Disabled
 uses a circle with a diagonal slash. These drawings keep inherited `currentColor`,
-transparent negative space, the existing native pulse and blue active text, and the
+transparent negative space, the existing native pulse and blue transfer text, and the
 unchanged status meanings. Busy transitions retain their native animation phase;
 terminal states stop the pulse. The icon slot and bar placement do not change.
 
@@ -441,46 +453,12 @@ using the same optical envelope as the other status icons. The save-outline draw
 and its scale transform are removed. The icon slot, row, label placement, status
 meaning, and active animation are unchanged.
 
-The mounted game-details header also owns a temporary artwork extension in Steam's native
-Gamepad document. This applies to either a visible Steam Cloud band or a Ludusavi row, including
-when no trailer is playing. It selects only the current app's full-size Steam hero or custom
-shortcut hero. Artwork and the status band must belong to the same native
-`appDetailsClasses.InnerContainer`; simultaneous entering/exiting headers cannot borrow
-another route's row or a shared outer ancestor. A full-width, in-flow band must meet
-the unextended artwork's lower edge. Its actual layout height determines the extension;
-transform-scaled screen heights only locate the edge.
-Compact, moved, and genuinely hidden rows do not create a new extension. Hit-testing retains
-normal occlusion rejection; there is no footer exception. Initial measurement runs after
-the native slot's layout effects, not against its temporary hidden row. Image extensions
-share their genuine unextended baseline, original inline styles, and owner token, so
-overlapping mounts cannot add the band twice or let stale cleanup undo a successor.
-Native DOM, stylesheet, scroll, resize, and band-size changes resync the artwork.
-
-The allocator preserves the v0.4.9 native game-view placement. It never writes
-`--CGV-top-panel-height` or `--CGV-image-height`, does not move Play controls or Activity,
-and does not reposition either a Steam Cloud row or a Ludusavi row to pass visibility checks.
-Native visibility, complete-label, and conservative message-paint checks decide
-ownership. Footer interaction padding alone does not reject a readable message;
-genuinely footer-covered or clipped messages still yield to the same-page fallback
-without a layout adjustment.
-
-For recognized Clean Gameview artwork equations, minimum coverage on the native header
-background and matching native image can keep a Metadata trailer full-size without changing
-Metadata's target/video or its shared band allowance. With no matching image, the
-app-attributed native background alone can retain coverage. These are paint reservations,
-not native layout-budget reservations.
-
-Minimum-height and image-extension leases save genuine values/priorities and owner tokens.
-A new lifecycle can adopt them, but a stale lifecycle cannot reacquire a successor's lease
-through a late callback and then remove it during cleanup. External stylesheet or ancestor
-geometry changes invalidate owned natural-height snapshots and remeasure coverage in the
-same scheduled frame. No native budget is temporarily removed or rewritten.
-
-Steam and non-Steam placement, selected theme appearance, Metadata coverage, a no-image
-control, same-game fallback, away-page silence, and retained results were live-checked.
-Other theme layouts can still hide or clip the normal row; they are not changed to force
-native availability.
-The launch-time BrowserView strip remains separate.
+With Clean Gameview, `theme/layout.css` extends the hero artwork coverage in pure CSS behind
+empty, Steam Cloud, and Ludusavi status rows without moving Play controls or Activity, and
+without a JavaScript hero-height observer. This preserves v0.4.9 native game-view placement,
+avoids enter/exit zoom transitions across Steam and non-Steam pages, and never writes
+`--CGV-top-panel-height` or `--CGV-image-height` or rewrites a trailer plugin's inline
+styles. The launch-time BrowserView strip remains separate.
 
 ### Optional CSS Loader theme
 
@@ -505,34 +483,28 @@ already have run. The plugin logs a warning when the reload fails or when CSS Lo
 reply (`{"fails": [[theme_dir, error], ...]}`) lists the `SDH-Ludusavi Status` theme; load
 errors of other themes are ignored.
 
-`layout.css` retains the v0.4.9 empty-slot selectors. It reserves a 30-pixel direct empty
-panel immediately after the Play section, before Activity. Only a native route containing
-that empty panel receives the `--CGV-image-height + 30px` artwork minimum. Populated Steam
-Cloud or Ludusavi rows do not create another spacer, and the stylesheet does not move
-native controls or status rows.
-
-Ludusavi and Metadata can share a native-window WeakMap for an external measured-band
-allowance. The first owner saves the genuine inline variable value/priority, and only the
-current owner restores it. Native minimum-coverage and image-extension leases provide the
-same stale-owner protection independently of that shared allowance. Native coverage does
-not rewrite Metadata's trailer styles or native layout budgets.
-Steam's page-scale transition remains unchanged. Without CSS Loader or with the theme
-disabled, the mounted header's measured artwork extension remains in use.
+`layout.css` retains the v0.4.9 empty-slot selectors and extends Clean Gameview's hero
+artwork minimum (`calc(var(--CGV-image-height, 0px) + 30px)`) whenever the direct sibling
+immediately after the Play section is an empty panel, a Steam Cloud status row, or a
+Ludusavi status row. It reserves a 30-pixel height only for that empty panel before
+Activity; populated Steam Cloud or Ludusavi rows do not create another spacer, and the
+stylesheet does not move native controls or status rows. Steam's page-scale transition
+remains unchanged.
 
 `Save Status` is a three-notch CSS Loader slider: `Default` injects no extra color stylesheet,
 `Clean View` injects a translucent play-section-style background with no top-edge
 shadow, and `Custom` injects the user-selected background, text, icon, and inset outline
 colors. The four color pickers are visible only when Custom is selected and their alpha channels control
 transparency. A separate `Outline Width` slider provides Off, Thin, Medium, and Thick;
-CSS Loader shows it in all three modes, but only Custom reads its CSS variable. Active
-Ludusavi text/icon styling, native Steam Cloud transfer colors/pulse, and both
+CSS Loader shows it in all three modes, but only Custom reads its CSS variable. Ludusavi
+transfer text and pulsing icons, native Steam Cloud transfer colors/pulse, and both
 implementations' problem rows retain their own visual state. Accepted post-game native labels use
 the canonical full status text; compact inventory, durable-history, and non-post-game labels and
 all accessible descriptions retain their existing meanings.
 
 The theme targets Steam's Cloud-status CSS module selectors, translated by CSS Loader
 for the current Steam client, plus stable `data-sdh-ludusavi-*` attributes on the
-plugin's row, label, and icon. The row also exposes tone and active state to keep
+plugin's row, label, and icon. The row also exposes tone, pulsing, and transferring state to keep
 problem and running states distinct. Apart from the empty-panel spacer and artwork
 reservation, the theme never changes status-row dimensions, placement, visibility,
 focus, or hit testing: those properties participate in details-row ownership and

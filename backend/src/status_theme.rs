@@ -12,7 +12,7 @@ use tempfile::Builder;
 const THEME_NAME: &str = "SDH-Ludusavi Status";
 const TRANSLATIONS_FILE: &str = "css_translations.json";
 const MAX_TRANSLATIONS_BYTES: u64 = 16 * 1024 * 1024;
-const STATUS_CLASS_LOOKUPS: [(&str, &[&str]); 10] = [
+const STATUS_CLASS_LOOKUPS: [(&str, &[&str]); 8] = [
     (
         "row",
         &[
@@ -68,27 +68,11 @@ const STATUS_CLASS_LOOKUPS: [(&str, &[&str]); 10] = [
         ],
     ),
     (
-        "appDetailsInnerContainer",
-        &[
-            "9jzUK0EK_InnerContainer",
-            "appdetails_InnerContainer_1Svpj",
-            "appdetails_InnerContainer",
-        ],
-    ),
-    (
         "playSection",
         &[
             "L3jh3XgZ_PlaySection",
             "basicappdetailssectionstyler_PlaySection_3scbH",
             "basicappdetailssectionstyler_PlaySection",
-        ],
-    ),
-    (
-        "headerBackgroundImage",
-        &[
-            "ELzXGJn8_HeaderBackgroundImage",
-            "sharedappdetailsheader_HeaderBackgroundImage_1sarA",
-            "sharedappdetailsheader_HeaderBackgroundImage",
         ],
     ),
 ];
@@ -477,6 +461,7 @@ mod tests {
                 "cuOVbdpY_CloudStatusRow": ["appdetailsplaysection_CloudStatusRow_QvHky", "_705czaYU-Ik-"],
                 "cuOVbdpY_CloudStatusIcon": ["_1PrjvpmQ3CUjn45PN1Ed6V", "P5EjdmRjmj0-"],
                 "L3jh3XgZ_PlaySection": ["_3scbHORkYB7utTUGfkMCC_", "XzQVNZx-stM-"],
+                "9jzUK0EK_InnerContainer": ["appdetails_InnerContainer_1Svpj", "aqfOaplliDM-"],
                 "ELzXGJn8_HeaderBackgroundImage": ["_1IX7FPSY9Jb82KhBVBSkZa", "rzNYjeGJ-u8-"],
                 "cuOVbdpY_CloudSyncProblem": ["_2bzio1wm1zWNDGZdaQ2qHo", "invalid class!"]
             }"#,
@@ -495,10 +480,8 @@ mod tests {
             resolved.get("playSection").map(String::as_str),
             Some("XzQVNZx-stM-")
         );
-        assert_eq!(
-            resolved.get("headerBackgroundImage").map(String::as_str),
-            Some("rzNYjeGJ-u8-")
-        );
+        assert!(!resolved.contains_key("headerBackgroundImage"));
+        assert!(!resolved.contains_key("appDetailsInnerContainer"));
         assert!(!resolved.contains_key("problem"));
 
         let outside = root.path().join("outside.json");

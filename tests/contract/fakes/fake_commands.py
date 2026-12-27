@@ -147,11 +147,15 @@ def run_ludusavi(argv: list[str], runner: str = "bundled") -> int:
         print("fake Ludusavi requires --config DIR", file=sys.stderr)
         return 64
     config, command_args = arguments[1], arguments[2:]
+    manifest_flag = None
+    if command_args and command_args[0] in {"--try-manifest-update", "--no-manifest-update"}:
+        manifest_flag = command_args.pop(0)
     record: dict[str, Any] = {
         "argv": argv,
         "runner": runner,
         "config": config,
         "command_args": command_args,
+        "manifest_flag": manifest_flag,
         "pid": os.getpid(),
         "pgid": os.getpgid(0),
         "child_environment": {
@@ -161,6 +165,14 @@ def run_ludusavi(argv: list[str], runner: str = "bundled") -> int:
     _append_record("SDH_CONTRACT_FAKE_LOG", record)
     scenario = _scenario().get(runner, {})
     key = _response_key(command_args)
+    if (
+        scenario.get("manifest_update_fails") is True
+        and key in {"backup", "backup_preview"}
+        and manifest_flag != "--no-manifest-update"
+    ):
+        print("Error: Unable to check for an update to the manifest file.", file=sys.stderr)
+        if manifest_flag is None:
+            return 1
     response = scenario.get("responses", {}).get(key, {})
     _hang_if_configured(response)
 
@@ -170,11 +182,13 @@ def run_ludusavi(argv: list[str], runner: str = "bundled") -> int:
             print("SDH_CONTRACT_LUDUSAVI_BIN is required for real Ludusavi mode", file=sys.stderr)
             return 78
         executable = str(Path(binary).resolve())
+        # Keep the plugin's flag in place, so the real parser checks it, but never use the network.
         command = [
             executable,
-            "--no-manifest-update",
+            *([] if manifest_flag == "--no-manifest-update" else ["--no-manifest-update"]),
             "--config",
             config,
+            *([manifest_flag] if manifest_flag else []),
             *command_args,
         ]
         environment = os.environ.copy()

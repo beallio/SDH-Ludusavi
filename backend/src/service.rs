@@ -311,10 +311,9 @@ impl BackendService {
                 };
                 let game_name = optional_string(1, "game_name")?;
                 let app_id = optional_string(2, "app_id")?;
-                let backup_path = self.operations.get_backup_path().ok().flatten();
-                Ok(self
-                    .syncthing
-                    .start_watch(phase, game_name, app_id, backup_path.as_deref()))
+                Ok(self.syncthing.start_watch(phase, game_name, app_id, || {
+                    self.operations.get_backup_path().ok().flatten()
+                }))
             }
             "get_syncthing_activity" => {
                 expect_args(method, args, 1)?;
@@ -721,9 +720,7 @@ impl BackendService {
             Err(OperationError::Locked(_)) => {
                 return Ok(self.skip_lifecycle("exit", &game_name, "operation_running"));
             }
-            Err(OperationError::Cancelled | OperationError::Failed(_)) => {
-                return Ok(self.skip_lifecycle("exit", &game_name, "preview_failed"));
-            }
+            Err(error) => return Ok(self.skip_failed_exit_check(&game_name, error)),
         };
         let game_name = game["name"].as_str().unwrap_or(&game_name);
         if !self.game_sync_enabled(game_name) {
@@ -740,9 +737,7 @@ impl BackendService {
             Err(OperationError::Locked(_)) => {
                 return Ok(self.skip_lifecycle("exit", game_name, "operation_running"));
             }
-            Err(OperationError::Cancelled | OperationError::Failed(_)) => {
-                return Ok(self.skip_lifecycle("exit", game_name, "preview_failed"));
-            }
+            Err(error) => return Ok(self.skip_failed_exit_check(game_name, error)),
         };
         let games = preview.get("games").and_then(Value::as_object);
         let Some(output) = games.and_then(|games| games.get(game_name)) else {
@@ -1079,6 +1074,13 @@ impl BackendService {
             .filter_map(Value::as_str)
             .map(sanitize_game_name)
             .any(|disabled| disabled == game_name)
+    }
+
+    fn skip_failed_exit_check(&self, game_name: &str, error: OperationError) -> Value {
+        if let OperationError::Failed(message) = error {
+            self.log("error", &message, Some("exit"), Some(game_name));
+        }
+        self.skip_lifecycle("exit", game_name, "preview_failed")
     }
 
     fn skip_lifecycle(&self, operation: &str, game_name: &str, reason: &str) -> Value {

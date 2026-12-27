@@ -6,11 +6,15 @@
 }
 
 /* Clean Gameview stops the hero at the play bar. Extend its existing artwork
-   behind an empty status row without moving the play controls or Activity. */
+   behind the save-status band without moving the play controls or Activity. */
 .appdetails_InnerContainer_1Svpj:has(
   .basicappdetailssectionstyler_AppDetailsRoot_3fp5y
     > .basicappdetailssectionstyler_PlaySection_3scbH
-    + .Panel:empty
+    + :is(
+      .Panel:empty,
+      .appdetailsplaysection_CloudStatusRow_QvHky,
+      [data-sdh-ludusavi-status-row="true"]
+    )
 ) :is(
   .sharedappdetailsheader_HeaderBackgroundImage_1sarA,
   .sharedappdetailsheader_ImgSrc__dije

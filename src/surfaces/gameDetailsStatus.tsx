@@ -4,12 +4,10 @@ import type { CSSProperties, ReactElement, ReactNode } from "react";
 
 import type { LudusaviStateStore } from "../state/ludusaviState";
 import { sessionFromAppOverview } from "../utils/steam";
-import { getAppDetailsForAppID, getAppOverviewForAppID, getGamepadMainWindow, subscribeToAppDetails } from "../utils/steamRuntime";
+import { getAppDetailsForAppID, getAppOverviewForAppID, subscribeToAppDetails } from "../utils/steamRuntime";
 import { selectGameDetailsStatus, getSteamCloudEligibility, type GameDetailsStatusViewModel } from "./gameDetailsStatusModel";
-import { isStatusPaintMeasurement, measureStatusBandPaint, mountGameDetailsArtworkBackdrop } from "./gameDetailsArtworkBackdrop";
 import { nativeIconSvgForAutoSyncStatus } from "./nativeGameDetailsStatusIcon";
 import type { DetailsStatusPresentationSurface } from "./autoSyncStatusSurface";
-import { isNativeStatusMessageUnoccluded } from "./nativeStatusMessageVisibility";
 import { ensureStatusRowFallbackStyles, getNativeGameDetailsStatusClasses, type NativeGameDetailsStatusClasses } from "./gameDetailsStatusClasses";
 
 const GAME_DETAILS_ROUTE = "/library/app/:appid";
@@ -18,7 +16,28 @@ const GAME_DETAILS_ROUTE = "/library/app/:appid";
 // update an already-mounted details page without a navigation.
 const GAME_DETAILS_ROUTE_REPLACEMENT_GRACE_MS = 2_500;
 // Bump when an existing route wrapper cannot render the newest status-row contract.
-const GAME_DETAILS_ROUTE_RENDER_VERSION = 25;
+const GAME_DETAILS_ROUTE_RENDER_VERSION = 28;
+const PAINT_SUPPRESSED_MARKER = "data-sdh-ludusavi-paint-suppressed";
+const paintMeasurements = new WeakSet<Node>();
+
+function isStatusPaintMeasurement(record: MutationRecord): boolean {
+  return record.type === "attributes" && record.attributeName === "style" && paintMeasurements.has(record.target);
+}
+
+function measureStatusBandPaint<T>(element: HTMLElement, measure: () => T): T {
+  const style = element.style;
+  if (element.getAttribute?.(PAINT_SUPPRESSED_MARKER) !== "true" || style?.getPropertyValue("opacity") !== "0") return measure();
+  // Some DOM shims expose unknown members as style properties (strings), so check the type.
+  const priority = typeof style.getPropertyPriority === "function" ? style.getPropertyPriority("opacity") : "";
+  paintMeasurements.add(element);
+  style.removeProperty("opacity");
+  try {
+    return measure();
+  } finally {
+    style.setProperty("opacity", "0", priority);
+    queueMicrotask(() => paintMeasurements.delete(element));
+  }
+}
 const EXTERNAL_PAINT_EVENTS = [
   "transitionstart", "transitionend", "transitioncancel",
   "animationstart", "animationend", "animationcancel",
@@ -279,11 +298,6 @@ function ActiveGameDetailsStatusHeader({ appID, header, headerProps, store, stat
     () => statusSurface.shouldDetailsRowYield(appID),
     () => statusSurface.shouldDetailsRowYield(appID),
   );
-  useLayoutEffect(() => {
-    const hostWindow = getGamepadMainWindow();
-    if (!hostWindow) return;
-    return mountGameDetailsArtworkBackdrop(hostWindow, appID);
-  }, [appID]);
   useEffect(() => {
     const refreshDetails = () => setDetails(getAppDetailsForAppID(appID));
     refreshDetails();
@@ -342,12 +356,21 @@ function NativeStatusSlot({ nativeStatus, row, classes }: NativeStatusSlotProps)
       }
       setNativeOccupied(occupied);
     };
-    update();
     const HostMutationObserver = getStatusHostWindow(element)?.MutationObserver;
     const observer = HostMutationObserver ? new HostMutationObserver((records) => {
+      if (records.some((record) => record.type === "childList")) observeTargets();
       if (records.some((record) => !isStatusPaintMeasurement(record))) update();
     }) : null;
-    observer?.observe(parent, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden"] });
+    const observeTargets = () => {
+      observer?.disconnect();
+      observer?.observe(parent, { childList: true });
+      for (let sibling = element.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+        if (sibling.classList.contains(classes.playSection)) break;
+        observer?.observe(sibling, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
+      }
+    };
+    update();
+    observeTargets();
     return () => observer?.disconnect();
   }, [element, classes]);
   return createElement(Fragment, null,
@@ -373,7 +396,15 @@ export function detailsRowPaintStyle(suppressed: boolean): Pick<CSSProperties, "
 
 export function GameDetailsStatusRow({ appID, model, statusSurface, suppressed, classes: providedClasses, nativeOccupied = false, onElement }: GameDetailsStatusRowProps): ReactNode {
   const [element, setElement] = useState<HTMLDivElement | null>(null);
-  const visible = useVisibleLayout(element, model.label);
+  const needsOwnership = useSyncExternalStore(
+    statusSurface.subscribeDetailsPresentation,
+    () => statusSurface.wantsDetailsOwner?.(appID) ?? true,
+    () => statusSurface.wantsDetailsOwner?.(appID) ?? true,
+  );
+  const visible = useVisibleLayout(
+    needsOwnership && model.canOwnStatusArea && !nativeOccupied ? element : null,
+    model.label,
+  );
   const classes = providedClasses ?? getNativeGameDetailsStatusClasses();
   useLayoutEffect(() => {
     if (!model.canOwnStatusArea || !visible || nativeOccupied) return;
@@ -388,6 +419,9 @@ export function GameDetailsStatusRow({ appID, model, statusSurface, suppressed, 
   const status = model.status ?? "unknown";
   const value = model.label.startsWith("Ludusavi: ") ? model.label.slice("Ludusavi: ".length) : model.label;
   const problem = model.tone === "warning" || model.tone === "error";
+  // Steam pulses the icon for all running work, but turns the text blue only for transfers.
+  const pulsing = model.active && !problem;
+  const transferring = pulsing && status !== "checking";
   const svg = nativeIconSvgForAutoSyncStatus(status, classes.iconSvg);
   return createElement("div", {
     ref: setElement,
@@ -398,19 +432,20 @@ export function GameDetailsStatusRow({ appID, model, statusSurface, suppressed, 
     "data-sdh-ludusavi-status-row": "true",
     "data-sdh-ludusavi-status-appid": appID,
     "data-sdh-ludusavi-tone": model.tone,
-    "data-sdh-ludusavi-active": String(model.active),
+    "data-sdh-ludusavi-pulsing": String(pulsing),
+    "data-sdh-ludusavi-transferring": String(transferring),
     "data-sdh-ludusavi-paint-suppressed": String(suppressed),
     style: nativeOccupied ? { display: "none" } : detailsRowPaintStyle(suppressed),
   },
   createElement("span", {
     "aria-hidden": true,
-    className: `${classes.icon}${model.active ? ` ${classes.syncing}` : ""}`,
+    className: `${classes.icon}${pulsing ? ` ${classes.syncing}` : ""}`,
     "data-sdh-ludusavi-status-icon": "true",
     dangerouslySetInnerHTML: { __html: svg },
   }),
   createElement("span", { className: classes.label, "data-sdh-ludusavi-status-label": "true" },
     "Ludusavi: ",
-    createElement("span", { className: model.active && !problem ? classes.activeValue : undefined }, value),
+    createElement("span", { className: transferring ? classes.activeValue : undefined }, value),
   ));
 }
 
@@ -427,6 +462,12 @@ export function isFullyIntersecting(entry: StatusIntersection | undefined): bool
     && entry.intersectionRect.height >= entry.boundingClientRect.height - 1);
 }
 
+function isWithinViewport(element: Element): boolean {
+  const { top, right, bottom, left } = element.getBoundingClientRect();
+  const { clientWidth, clientHeight } = element.ownerDocument.documentElement;
+  return top >= -1 && left >= -1 && right <= clientWidth + 1 && bottom <= clientHeight + 1;
+}
+
 type StatusHostWindow = Window & {
   IntersectionObserver?: typeof IntersectionObserver;
   ResizeObserver?: typeof ResizeObserver;
@@ -441,25 +482,19 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
   const [visible, setVisible] = useState(false);
   const scheduleVisibilityCheck = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
-    if (!element) return;
+    if (!element) {
+      setVisible(false);
+      return;
+    }
     const hostWindow = getStatusHostWindow(element);
     if (!hostWindow) return;
     let frame: number | null = null;
-    let fullyIntersecting = hostWindow.IntersectionObserver === undefined;
+    // The first intersection entry arrives after a frame. Start from geometry so
+    // a visible row claims the exit status before it can paint as suppressed.
+    let fullyIntersecting = hostWindow.IntersectionObserver === undefined || isWithinViewport(element);
     const watchStyles = () => {
-      mutationObserver?.observe(element, {
-        attributes: true,
-        attributeFilter: ["class", "style", "hidden"],
-        childList: true,
-        characterData: true,
-        subtree: true,
-      });
-      for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
-        if (ancestor !== element.ownerDocument.body) mutationObserver?.observe(ancestor, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
-      }
       // Footer and overlay branches can paint over a readable message without
-      // changing the row or its ancestors. Observe body descendants so their
-      // paint changes release or reacquire ownership without a label update.
+      // changing the row itself, so watch body while active and head style sheets.
       const body = element.ownerDocument.body;
       if (body) mutationObserver?.observe(body, {
         attributes: true,
@@ -468,7 +503,7 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
         characterData: true,
         subtree: true,
       });
-      if (element.ownerDocument.head) mutationObserver?.observe(element.ownerDocument.head, { childList: true, characterData: true, subtree: true, attributes: true });
+      if (element.ownerDocument.head) mutationObserver?.observe(element.ownerDocument.head, { childList: true });
     };
     const update = () => {
       frame = null;
@@ -476,7 +511,7 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
       // Ignore those synchronous measurement writes in the existing observer.
       const nextVisible = isVisibleStatusBand(element, fullyIntersecting)
         && isStatusLabelFullyVisible(element);
-      setVisible(nextVisible);
+      setVisible(nextVisible || isPageFading(element));
     };
     const schedule = () => {
       if (frame !== null) return;
@@ -523,6 +558,17 @@ function useVisibleLayout(element: HTMLDivElement | null, label: string): boolea
   return visible;
 }
 
+// Steam fades a whole game page in. Until that ends, the row cannot be judged, so it
+// keeps the status and appears with its page. The transition's end event rechecks it.
+function isPageFading(element: Element): boolean {
+  for (let page = element.parentElement; page; page = page.parentElement) {
+    const fading = page.getAnimations?.().some((animation) =>
+      "transitionProperty" in animation && animation.transitionProperty === "opacity" && animation.playState === "running");
+    if (fading) return true;
+  }
+  return false;
+}
+
 export function isStatusLabelFullyVisible(element: HTMLDivElement): boolean {
   const label = element.querySelector<HTMLElement>("[data-sdh-ludusavi-status-label=\"true\"]");
   if (!label) return false;
@@ -560,6 +606,79 @@ function hasCompleteNativeStatusMessage(element: HTMLElement): boolean {
   return Boolean(label?.textContent?.trim() && icon?.querySelector("svg"));
 }
 
+const REPLACED_PAINT_TAGS = new Set([
+  "AUDIO", "BUTTON", "CANVAS", "EMBED", "IFRAME", "IMG", "INPUT", "METER",
+  "OBJECT", "PROGRESS", "SELECT", "SVG", "TEXTAREA", "VIDEO",
+]);
+
+function isTransparentPaint(value: string | undefined): boolean {
+  if (!value) return true;
+  const color = value.trim().toLowerCase();
+  if (color === "" || color === "transparent") return true;
+  if (/^rgba\([^)]*,\s*0(?:\.0+)?\s*\)$/.test(color)) return true;
+  if (/^hsla\([^)]*,\s*0(?:\.0+)?%?\s*\)$/.test(color)) return true;
+  if (/^#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)$/.test(color)) return true;
+  return false;
+}
+
+function isPaintedOverlayElement(element: Element, hostWindow: Window): boolean {
+  const style = hostWindow.getComputedStyle?.(element);
+  if (!style) return true;
+  if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse"
+    || (style.opacity !== "" && Number(style.opacity) <= 0)) return false;
+  if (REPLACED_PAINT_TAGS.has(element.tagName.toUpperCase())
+    || (typeof element.closest === "function" && element.closest("svg") !== null)) return true;
+  if (!isTransparentPaint(style.backgroundColor)) return true;
+  if (style.backgroundImage && style.backgroundImage !== "none") return true;
+  if (style.boxShadow && style.boxShadow !== "none") return true;
+  if (style.filter && style.filter !== "none") return true;
+  const backdrop = style.backdropFilter || (style as unknown as Record<string, string>).webkitBackdropFilter;
+  if (backdrop && backdrop !== "none") return true;
+  for (const side of ["Top", "Right", "Bottom", "Left"] as const) {
+    const record = style as unknown as Record<string, string>;
+    const width = Number.parseFloat(record[`border${side}Width`] || "0");
+    const borderStyle = record[`border${side}Style`] || "solid";
+    if (width > 0 && borderStyle !== "none" && borderStyle !== "hidden"
+      && !isTransparentPaint(record[`border${side}Color`])) return true;
+  }
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3 && child.nodeValue?.trim()) return true;
+  }
+  return false;
+}
+
+function isMessageStackClear(row: HTMLElement, hostDocument: Document, hostWindow: Window): boolean {
+  if (typeof hostDocument.elementsFromPoint !== "function") return false;
+  const label = row.querySelector<HTMLElement>('[data-sdh-ludusavi-status-label="true"]');
+  const iconSvg = row.querySelector<SVGElement>('[data-sdh-ludusavi-status-icon="true"] svg');
+  if (!label) return false;
+  const labelRect = label.getBoundingClientRect();
+  if (labelRect.width <= 0 || labelRect.height <= 0) return false;
+  const labelCenterX = labelRect.left + labelRect.width / 2;
+  const labelCenterY = labelRect.top + labelRect.height / 2;
+  const points: Array<[number, number]> = [
+    [labelCenterX, labelCenterY],
+    [Math.min(labelRect.right, labelRect.left + 2), labelCenterY],
+    [Math.max(labelRect.left, labelRect.right - 2), labelCenterY],
+    [labelCenterX, Math.max(labelRect.top, labelRect.bottom - 2)],
+  ];
+  if (iconSvg) {
+    const iconRect = iconSvg.getBoundingClientRect();
+    if (iconRect.width > 0 && iconRect.height > 0) {
+      points.unshift([iconRect.left + iconRect.width / 2, iconRect.top + iconRect.height / 2]);
+    }
+  }
+  for (const [x, y] of points) {
+    const stack = hostDocument.elementsFromPoint(x, y);
+    const rowIndex = stack.findIndex((candidate) => candidate === row || row.contains(candidate));
+    if (rowIndex < 0) return false;
+    for (let i = 0; i < rowIndex; i += 1) {
+      if (isPaintedOverlayElement(stack[i], hostWindow)) return false;
+    }
+  }
+  return true;
+}
+
 function isThemedStatusBandVisible(element: HTMLDivElement): boolean {
   const ownerDocument = element.ownerDocument;
   const hostDocument = ownerDocument ?? document;
@@ -583,10 +702,13 @@ function isThemedStatusBandVisible(element: HTMLDivElement): boolean {
   }
   const root = hostDocument.documentElement;
   if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= root.clientHeight || rect.left >= root.clientWidth) return false;
-  if (typeof hostDocument.elementFromPoint === "function") {
+  // Steam sets pointer-events: none on a page that is leaving. Hit tests then skip
+  // the row, so a miss does not mean that something covers it.
+  if (typeof hostDocument.elementFromPoint === "function"
+    && hostWindow.getComputedStyle?.(element)?.pointerEvents !== "none") {
     const top = hostDocument.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     if (top && !element.contains(top)
-      && (!hasCompleteNativeStatusMessage(element) || !isNativeStatusMessageUnoccluded(element, top))) return false;
+      && (!hasCompleteNativeStatusMessage(element) || !isMessageStackClear(element, hostDocument, hostWindow))) return false;
   }
   return true;
 }

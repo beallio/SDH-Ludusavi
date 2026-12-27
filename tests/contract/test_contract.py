@@ -1662,6 +1662,56 @@ def test_exit_preview_not_processed_never_requests_backup(
     )
 
 
+def _game_backup_flags(backend: ContractHarness, first_record: int) -> list[tuple[bool, str]]:
+    return [
+        ("--preview" in record["command_args"], record["manifest_flag"])
+        for record in backend.fake_processes()[first_record:]
+        if record["command_args"][:1] == ["backup"] and GAME in record["command_args"]
+    ]
+
+
+@pytest.mark.contract_lifecycle
+def test_backups_continue_with_the_saved_manifest_when_its_update_fails(
+    backend: ContractHarness,
+) -> None:
+    rpc(backend, "refresh_games", True, APP_ID)
+    rpc(backend, "update_settings", {"kind": "auto_sync", "enabled": True})
+    (backend.config_dir / "manifest.yaml").write_text("{}\n", encoding="utf-8")
+    backend.set_scenario({"flatpak": {"manifest_update_fails": True}})
+    tried, skipped = "--try-manifest-update", "--no-manifest-update"
+
+    first = len(backend.fake_processes())
+    assert rpc(backend, "check_game_exit", GAME, APP_ID)["status"] == "needed"
+    assert _game_backup_flags(backend, first) == [(True, tried)]
+
+    # The refresh after each backup must not wait for the network again.
+    for method, args in [("backup_game_on_exit", (GAME, APP_ID)), ("force_backup", (GAME,))]:
+        first = len(backend.fake_processes())
+        assert rpc(backend, method, *args)["status"] == "backed_up"
+        assert _game_backup_flags(backend, first) == [(False, tried), (True, skipped)]
+
+    # An unreadable manifest must fail a full scan instead of emptying the game list.
+    refreshed = rpc(backend, "refresh_games", True, APP_ID)
+    assert refreshed["dependency_error"]
+    assert GAME in [game["name"] for game in refreshed["games"]]
+
+
+@pytest.mark.contract_lifecycle
+def test_missing_manifest_keeps_the_update_error_and_logs_it(backend: ContractHarness) -> None:
+    rpc(backend, "refresh_games", True, APP_ID)
+    rpc(backend, "update_settings", {"kind": "auto_sync", "enabled": True})
+    backend.set_scenario({"flatpak": {"manifest_update_fails": True}})
+
+    assert rpc(backend, "check_game_exit", GAME, APP_ID)["reason"] == "preview_failed"
+    assert any(
+        entry["level"].lower() == "error"
+        and entry["game_name"] == GAME
+        and "Unable to check for an update to the manifest file" in entry["message"]
+        for entry in rpc(backend, "get_recent_logs")
+    )
+    assert rpc(backend, "force_backup", GAME)["status"] == "failed"
+
+
 @pytest.mark.contract_operations
 def test_no_change_operations_record_skips(backend: ContractHarness) -> None:
     rpc(backend, "refresh_games", True, APP_ID)
@@ -2004,13 +2054,17 @@ def test_lifecycle_newer_save_guard_and_launch_gate_contract(
         {"kind": "game_sync", "game_name": GAME, "enabled": True},
     )["auto_sync_enabled"]
     rpc(backend, "refresh_games", True, APP_ID)
+    (backend.config_dir / "manifest.yaml").write_text("{}\n", encoding="utf-8")
 
+    first_start_record = len(backend.fake_processes())
     before_restore = sum(
         record["command_args"][:1] == ["restore"] and "--preview" not in record["command_args"]
         for record in backend.fake_processes()
     )
     start_check = rpc(backend, "check_game_start", GAME, APP_ID)
     assert start_check["status"] == "conflict"
+    # The game is paused, so no command may wait for the network.
+    assert _game_backup_flags(backend, first_start_record) == [(True, "--no-manifest-update")]
     assert datetime.fromisoformat(start_check["localModifiedAt"]).timestamp() == pytest.approx(
         (backend.root / "save.dat").stat().st_mtime
     )
@@ -2078,6 +2132,7 @@ def test_lifecycle_newer_save_guard_and_launch_gate_contract(
         )
         assert kept["status"] == "backed_up"
         _assert_command_after(backend, first_record, "backup")
+        assert _game_backup_flags(backend, first_record) == [(False, "--no-manifest-update")]
         _assert_history_entry(backend, "last_backup", "backup", "auto_start", "backed_up")
 
         first_record = len(backend.fake_processes())
@@ -2316,6 +2371,48 @@ def test_syncthing_watch_start_classifies_configuration_and_peer_failures(
         assert "UNRELATED" not in result["message"]
 
     assert start()["reason"] == "api_unavailable"
+
+
+@pytest.mark.contract_syncthing
+def test_syncthing_watch_looks_up_backup_path_only_when_needed(backend: ContractHarness) -> None:
+    config = backend.config_dir / "config.yaml"
+
+    def start() -> tuple[dict[str, Any], int]:
+        first_record = len(backend.fake_processes())
+        result = rpc(backend, "start_syncthing_activity_watch", "pre_game", GAME, APP_ID)
+        lookups = sum(
+            record["command_args"][:2] == ["config", "show"]
+            for record in backend.fake_processes()[first_record:]
+        )
+        return result, lookups
+
+    result, lookups = start()
+    assert (result["reason"], lookups) == ("not_configured", 0)
+
+    with _syncthing(backend):
+        backend.set_scenario(
+            {"flatpak": {"responses": {"config_show": {"exit_code": 23, "stderr": "failed"}}}}
+        )
+        result, lookups = start()
+        assert (result["reason"], lookups) == ("backup_path_unavailable", 1)
+
+        backend.set_scenario({})
+        result, lookups = start()
+        assert (result["status"], lookups) == ("watching", 1), "a failed lookup must be retried"
+        result, lookups = start()
+        assert (result["status"], lookups) == ("watching", 0)
+
+        backend.set_scenario(
+            {
+                "flatpak": {
+                    "responses": {"config_show": {"json": {"backup": {"path": "/unshared/backup"}}}}
+                }
+            }
+        )
+        modified = config.stat().st_mtime_ns + 1_000_000_000
+        os.utime(config, ns=(modified, modified))
+        result, lookups = start()
+        assert (result["reason"], lookups) == ("folder_not_found", 1)
 
 
 @pytest.mark.contract_syncthing

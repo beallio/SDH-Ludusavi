@@ -5,9 +5,9 @@ mod process;
 #[cfg(test)]
 use client::Runner;
 pub(crate) use client::{ConfigMarkerSnapshot, LudusaviPaths};
-use client::{LudusaviClient, find_flatpak, game_objects};
-pub(crate) use process::ProcessGroupCompletion;
+use client::{LudusaviClient, ManifestUpdate, find_flatpak, game_objects};
 use process::ProcessManager;
+pub(crate) use process::{PidFd, ProcessGroupCompletion};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -354,7 +354,7 @@ impl LudusaviOperations {
 
     pub(crate) fn exit_preview(&self, name: &str) -> Result<Value, OperationError> {
         self.run_operation_wait("exit_check", Some(name), Duration::from_secs(30), || {
-            self.client()?.backup_preview(Some(name))
+            self.client()?.backup_preview(name, ManifestUpdate::Try)
         })
     }
 
@@ -385,7 +385,7 @@ impl LudusaviOperations {
     ) -> Result<(Value, Option<ConfigMarkerSnapshot>), OperationError> {
         self.run_operation("backup", Some(name), || {
             let pre_mutation_marker = self.current_marker_snapshot_if_registry_current();
-            let output = self.client()?.backup(name, false)?;
+            let output = self.client()?.backup(name)?;
             Ok((output, pre_mutation_marker))
         })
     }
@@ -435,14 +435,7 @@ impl LudusaviOperations {
         Ok(Value::Object(versions))
     }
     pub fn get_backup_path(&self) -> Result<Option<String>, String> {
-        let output = self
-            .client()?
-            .json(&["config".to_owned(), "show".to_owned()], BACKUPS_TIMEOUT)?;
-        Ok(output
-            .pointer("/backup/path")
-            .and_then(Value::as_str)
-            .filter(|path| !path.trim().is_empty() && *path != "unknown")
-            .map(str::to_owned))
+        self.client()?.backup_path()
     }
 
     pub fn get_ludusavi_command(&self) -> Value {
@@ -586,7 +579,7 @@ impl LudusaviOperations {
                     client.restore(&game.name, false)?
                 }
             } else {
-                client.backup(&game.name, false)?
+                client.backup(&game.name)?
             };
             Ok((output, pre_mutation_marker))
         });
@@ -788,7 +781,7 @@ impl LudusaviOperations {
     ) -> Result<(), String> {
         let client = self.client()?;
         let (preview, backups) = thread::scope(|scope| {
-            let preview = scope.spawn(|| client.backup_preview(None));
+            let preview = scope.spawn(|| client.backup_preview_all());
             let backups = scope.spawn(|| client.backups(None));
             (preview.join(), backups.join())
         });
@@ -873,7 +866,8 @@ impl LudusaviOperations {
     ) -> Result<(), String> {
         let client = self.client()?;
         let (preview, backups) = thread::scope(|scope| {
-            let preview = scope.spawn(|| client.backup_preview(Some(name)));
+            // This follow-up to a backup or restore must not wait for the network.
+            let preview = scope.spawn(|| client.backup_preview(name, ManifestUpdate::Skip));
             let backups = scope.spawn(|| client.backups(Some(name)));
             (preview.join(), backups.join())
         });
@@ -1068,11 +1062,14 @@ fn conflict_metadata(
     let mut backup_modified_at: Option<String> = None;
     let mut backup_path: Option<String> = None;
     let (backups_result, preview_result) = if let Some(output) = prefetched_backups {
-        (Ok(output), client.backup_preview(Some(game)))
+        (
+            Ok(output),
+            client.backup_preview(game, ManifestUpdate::Skip),
+        )
     } else {
         let (backups, preview) = thread::scope(|scope| {
             let backups = scope.spawn(|| client.backups(Some(game)));
-            let preview = scope.spawn(|| client.backup_preview(Some(game)));
+            let preview = scope.spawn(|| client.backup_preview(game, ManifestUpdate::Skip));
             (backups.join(), preview.join())
         });
         (
@@ -1350,6 +1347,7 @@ pub(crate) mod test_support {
                 },
                 native_config: self.paths.native_config.clone(),
                 config_path: Mutex::new(None),
+                backup_path: Mutex::new(None),
                 execution_failed: AtomicBool::new(false),
                 version: Mutex::new(None),
             }));
@@ -1365,6 +1363,7 @@ pub(crate) mod test_support {
                 },
                 native_config: self.paths.native_config.clone(),
                 config_path: Mutex::new(None),
+                backup_path: Mutex::new(None),
                 execution_failed: AtomicBool::new(false),
                 version: Mutex::new(None),
             }));
@@ -1618,6 +1617,7 @@ mod tests {
             },
             native_config: operations.paths.native_config.clone(),
             config_path: std::sync::Mutex::new(None),
+            backup_path: std::sync::Mutex::new(None),
             version: std::sync::Mutex::new(None),
             execution_failed: AtomicBool::new(false),
         }));
@@ -1666,6 +1666,7 @@ mod tests {
             },
             native_config: operations.paths.native_config.clone(),
             config_path: std::sync::Mutex::new(None),
+            backup_path: std::sync::Mutex::new(None),
             version: std::sync::Mutex::new(None),
             execution_failed: AtomicBool::new(false),
         }));

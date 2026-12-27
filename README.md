@@ -6,13 +6,12 @@ Version 0.5.0 runs its save-management backend as a native program instead of th
 previous Python backend. It is designed to work with both the standard Decky Loader
 and the Decky fork that can start native plugins directly. Existing settings and
 backup history stay in place when you update; your Ludusavi backups are not moved.
-This version has not yet been tested as an installed plugin on a real Deck.
 
-![SDH-Ludusavi in Gaming Mode](assets/demo.webp?cacheBuster=28)
+![SDH-Ludusavi in Gaming Mode](assets/demo.webp?cacheBuster=29)
 
 You can see the latest save result on supported non-Steam game pages without opening the Decky menu. After automatic work when you quit a game, that game's page shows the full save message, such as local backup, upload, or upload-warning progress. Readable messages stay in the normal row even when a transparent footer area overlaps it. If a theme or the footer actually covers the message, a Steam-style fallback shows it on that same page. If you leave the page, the post-game message hides but the work continues. Returning shows the latest active state or retained result. Steam Cloud pages keep their usual Steam Cloud status.
 
-![Ludusavi showing Game save up to date on the X-Men Origins: Wolverine game page](assets/native-status-row.webp?cacheBuster=27)
+![Ludusavi showing Game save up to date on the X-Men Origins: Wolverine game page](assets/native-status-row.webp?cacheBuster=28)
 
 ## Before you install
 
@@ -98,7 +97,7 @@ The theme changes how the bars look on game pages, not how saves work. Warning a
 
 On game pages without a save-status bar, the theme leaves a blank row below the play controls before Activity. Clean View and Custom give this space the same background as their status bars; Custom also uses your outline choice. If you use Clean Gameview, the game's picture or trailer can show through the blank row. It does not show a save result. On an uninstalled Steam game, you may need to scroll down to see Activity.
 
-The plugin keeps Steam's original Play controls, status rows, and Activity positions when you open a game page. With Clean Gameview, artwork can extend behind the status area without moving those controls. A temporary switch to the fallback does not make the picture smaller. If a footer or theme hides, covers, or clips the normal row, the message uses the same-page fallback instead; the plugin does not move the row or force the page to scroll. Steam's normal page animation still plays.
+The plugin keeps Steam's original Play controls, status rows, and Activity positions when you open a game page. With Clean Gameview and the SDH-Ludusavi Status theme both turned on, artwork extends behind the status area without moving those controls. A temporary switch to the fallback does not make the picture smaller. If a footer or theme hides, covers, or clips the normal row, the message uses the same-page fallback instead; the plugin does not move the row or force the page to scroll. Steam's normal page animation still plays.
 
 ## Updates and help
 

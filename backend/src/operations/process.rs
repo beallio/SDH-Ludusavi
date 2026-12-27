@@ -1,10 +1,10 @@
 use super::*;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-struct PidFd(OwnedFd);
+pub(crate) struct PidFd(OwnedFd);
 
 impl PidFd {
-    fn open(pid: i32) -> Option<Self> {
+    pub(crate) fn open(pid: i32) -> Option<Self> {
         if pid <= 1 {
             return None;
         }
@@ -17,7 +17,7 @@ impl PidFd {
         }
     }
 
-    fn wait_readable(&self, max_wait: Duration) {
+    pub(crate) fn wait_readable(&self, max_wait: Duration) {
         if max_wait.is_zero() {
             return;
         }

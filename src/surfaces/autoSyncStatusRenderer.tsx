@@ -60,6 +60,19 @@ export function isSyncthingActiveStatus(status: AutoSyncStatusKind): boolean {
   );
 }
 
+/** Statuses that get Steam's problem band, without side lines. */
+export function isProblemStatus(status: AutoSyncStatusKind): boolean {
+  return (
+    status === "error" ||
+    status === "conflict" ||
+    status === "conflict_unresolved" ||
+    status === "syncthing_upload_incomplete" ||
+    status === "syncthing_unavailable" ||
+    status === "syncthing_folder_not_found" ||
+    status === "syncthing_no_peers"
+  );
+}
+
 export function isSyncthingStatus(status: AutoSyncStatusKind): boolean {
   return (
     status === "syncthing_pending_upload" ||
@@ -156,10 +169,10 @@ export function renderAutoSyncStatusHtml(
     ? `
 body { color: rgba(255, 255, 255, 0.7); font-family: "Motiva Sans", Arial, sans-serif; font-size: 12px; font-weight: 700; line-height: 22px; letter-spacing: 0.5px; }
 .bar { background: ${appearance.backgroundColor}; border: 0; padding: 4px 0; gap: 0; }
-.bar::before, .bar::after { content: ""; flex: 1; height: 2px; background: rgba(61, 68, 80, 0.54); }
+${isProblemStatus(state.status) ? "" : '.bar::before, .bar::after { content: ""; flex: 1; height: 2px; background: rgba(61, 68, 80, 0.54); }'}
 .text { min-width: 0; gap: 0; }
 .post-game-prefix { color: rgba(255, 255, 255, 0.7); }
-.post-game-value { color: ${active ? "#1a9fff" : "inherit"}; }
+.post-game-value { color: ${active && state.status !== "checking" ? "#1a9fff" : "inherit"}; }
 .icon { width: 16px; height: 16px; color: #dcdedf; margin: 0 8px; flex: 0 0 16px; }
 .icon-native { width: 16px; height: 16px; }
 @keyframes native-syncing { 0%, 100% { color: #dcdedf; } 50% { color: #3d4450; } }

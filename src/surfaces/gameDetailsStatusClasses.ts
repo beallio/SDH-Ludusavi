@@ -1,4 +1,4 @@
-import { appDetailsClasses, appDetailsHeaderClasses, basicAppDetailsSectionStylerClasses, playSectionClasses } from "@decky/ui";
+import { basicAppDetailsSectionStylerClasses, playSectionClasses } from "@decky/ui";
 
 export type NativeGameDetailsStatusClasses = Readonly<{
   row: string;
@@ -8,7 +8,6 @@ export type NativeGameDetailsStatusClasses = Readonly<{
   problem: string;
   syncing: string;
   activeValue: string;
-  appDetailsInnerContainer: string | null;
   playSection: string;
 }>;
 
@@ -20,9 +19,7 @@ export type TranslatedGameDetailsStatusClasses = Partial<Record<
   | "problem"
   | "syncing"
   | "activeValue"
-  | "appDetailsInnerContainer"
-  | "playSection"
-  | "headerBackgroundImage",
+  | "playSection",
   string
 >>;
 
@@ -57,21 +54,18 @@ const FALLBACK_STATUS_CSS = `
 }
 :where([data-sdh-ludusavi-status-icon="true"]) {
   height: 16px;
-  display: inline-flex;
-  align-items: center;
-  margin-inline-end: 8px;
   color: #dcdedf;
 }
 :where([data-sdh-ludusavi-status-icon="true"] svg) {
   width: 16px;
   height: 16px;
-  display: block;
+  margin: 0 8px 4px;
 }
 @keyframes sdh-ludusavi-native-syncing {
   0%, 100% { color: #dcdedf; }
   50% { color: #3d4450; }
 }
-:where([data-sdh-ludusavi-status-row="true"][data-sdh-ludusavi-active="true"] [data-sdh-ludusavi-status-icon="true"]) {
+:where([data-sdh-ludusavi-pulsing="true"] [data-sdh-ludusavi-status-icon="true"]) {
   animation: sdh-ludusavi-native-syncing 1.5s infinite;
 }
 :where([data-sdh-ludusavi-status-label="true"]) {
@@ -83,7 +77,7 @@ const FALLBACK_STATUS_CSS = `
   font-weight: 700;
   color: rgba(255, 255, 255, 0.7);
 }
-:where([data-sdh-ludusavi-status-row="true"][data-sdh-ludusavi-active="true"]:not([data-sdh-ludusavi-tone="warning"]):not([data-sdh-ludusavi-tone="error"]) [data-sdh-ludusavi-status-label="true"] > span) {
+:where([data-sdh-ludusavi-transferring="true"] [data-sdh-ludusavi-status-label="true"] > span) {
   color: #1a9fff;
 }
 `;
@@ -116,9 +110,7 @@ export function setTranslatedGameDetailsStatusClasses(
     "problem",
     "syncing",
     "activeValue",
-    "appDetailsInnerContainer",
     "playSection",
-    "headerBackgroundImage",
   ] as const) {
     const candidate = validClass(classes[key]);
     if (candidate) next[key] = candidate;
@@ -128,55 +120,59 @@ export function setTranslatedGameDetailsStatusClasses(
 }
 
 export function ensureStatusRowFallbackStyles(doc: Document | null | undefined): void {
-  if (!doc?.head || doc.getElementById(FALLBACK_STYLE_ID)) return;
-  const style = doc.createElement("style");
+  if (!doc?.head) return;
+  const existing = doc.getElementById(FALLBACK_STYLE_ID);
+  // A plugin update without a Steam restart leaves the older version's rules behind.
+  if (existing?.textContent === FALLBACK_STATUS_CSS) return;
+  const style = existing ?? doc.createElement("style");
   style.id = FALLBACK_STYLE_ID;
   style.textContent = FALLBACK_STATUS_CSS;
-  doc.head.appendChild(style);
+  if (!existing) doc.head.appendChild(style);
 }
 
-export function getNativeHeaderBackgroundClass(): string | null {
-  const native = validClass(
-    (appDetailsHeaderClasses as Record<string, unknown> | undefined)?.HeaderBackgroundImage,
-  );
-  return native ?? translatedClasses?.headerBackgroundImage ?? null;
+function steamClasses(): Record<keyof NativeGameDetailsStatusClasses, string | undefined> {
+  const play = playSectionClasses as Record<string, string | undefined> | undefined;
+  const basic = basicAppDetailsSectionStylerClasses as Record<string, string | undefined> | undefined;
+  return {
+    row: validClass(play?.CloudStatusRow),
+    icon: validClass(play?.CloudStatusIcon),
+    iconSvg: validClass(play?.CloudIconSVG),
+    label: validClass(play?.CloudStatusLabel),
+    problem: validClass(play?.CloudSyncProblem),
+    syncing: validClass(play?.CloudSynching),
+    activeValue: validClass(play?.CloudStatusUploading),
+    playSection: validClass(basic?.PlaySection),
+  };
+}
+
+/** True when Steam supplies every class, so the backend's translation file is not needed. */
+export function hasAllSteamStatusClasses(): boolean {
+  return Object.values(steamClasses()).every(Boolean);
 }
 
 export function getNativeGameDetailsStatusClasses(): NativeGameDetailsStatusClasses | null {
-  const play = playSectionClasses as Record<string, string | undefined> | undefined;
-  const details = appDetailsClasses as Record<string, string | undefined> | undefined;
-  const basic = basicAppDetailsSectionStylerClasses as Record<string, string | undefined> | undefined;
+  const steam = steamClasses();
   const allowFallback = isViteRuntime() || translatedClasses !== null;
 
-  const pick = (
-    nativeValue: string | undefined,
-    translatedValue: string | undefined,
-    fallbackValue: string,
-  ): string | undefined => {
-    const resolved = validClass(nativeValue) ?? translatedValue;
-    if (resolved) return resolved;
-    return allowFallback ? fallbackValue : undefined;
-  };
+  const pick = (key: keyof NativeGameDetailsStatusClasses): string | undefined =>
+    steam[key] ?? translatedClasses?.[key] ?? (allowFallback ? FALLBACK_CLASSES[key] : undefined);
 
-  const row = pick(play?.CloudStatusRow, translatedClasses?.row, FALLBACK_CLASSES.row);
-  const icon = pick(play?.CloudStatusIcon, translatedClasses?.icon, FALLBACK_CLASSES.icon);
-  const iconSvg = pick(play?.CloudIconSVG, translatedClasses?.iconSvg, FALLBACK_CLASSES.iconSvg);
-  const label = pick(play?.CloudStatusLabel, translatedClasses?.label, FALLBACK_CLASSES.label);
-  const problem = pick(play?.CloudSyncProblem, translatedClasses?.problem, FALLBACK_CLASSES.problem);
-  const syncing = pick(play?.CloudSynching, translatedClasses?.syncing, FALLBACK_CLASSES.syncing);
-  const activeValue = pick(play?.CloudStatusUploading, translatedClasses?.activeValue, FALLBACK_CLASSES.activeValue);
-  const appDetailsInnerContainer = validClass(details?.InnerContainer) ?? translatedClasses?.appDetailsInnerContainer ?? null;
-  const playSection = pick(basic?.PlaySection, translatedClasses?.playSection, FALLBACK_CLASSES.playSection);
+  const row = pick("row");
+  const icon = pick("icon");
+  const iconSvg = pick("iconSvg");
+  const label = pick("label");
+  const problem = pick("problem");
+  const syncing = pick("syncing");
+  const activeValue = pick("activeValue");
+  const playSection = pick("playSection");
 
   if (!row || !icon || !iconSvg || !label || !problem || !syncing || !activeValue || !playSection) return null;
   if (cachedClasses?.row === row && cachedClasses.icon === icon && cachedClasses.iconSvg === iconSvg
     && cachedClasses.label === label && cachedClasses.problem === problem && cachedClasses.syncing === syncing
     && cachedClasses.activeValue === activeValue
-    && cachedClasses.appDetailsInnerContainer === appDetailsInnerContainer
     && cachedClasses.playSection === playSection) return cachedClasses;
   cachedClasses = {
     row, icon, iconSvg, label, problem, syncing, activeValue,
-    appDetailsInnerContainer,
     playSection,
   };
   return cachedClasses;

@@ -3,11 +3,6 @@ import { GameStatus, RunningSession } from "../types";
 import { log } from "./logging";
 import { getRouterMainRunningApp, getGamepadMainWindow, getAppStore, getSteamClient, asRecord } from "./steamRuntime";
 
-let lastSteamUiGameContext: RunningSession | null = null;
-let lastSteamUiGameContextCapturedAt = 0;
-const STEAM_UI_GAME_CONTEXT_TTL_MS = 10_000;
-const STEAM_UI_CONTEXT_CAPTURE_INTERVAL_MS = 500;
-const STEAM_UI_CONTEXT_CAPTURE_SAMPLES = 10;
 const STEAM_UI_REACT_FIBER_MAX_DEPTH = 12;
 const STEAM_UI_REACT_CANDIDATE_MAX_COUNT = 64;
 const STEAM_UI_HOVERED_ELEMENT_MAX_COUNT = 4;
@@ -278,56 +273,10 @@ export function getFocusedSteamGameSession(): RunningSession | null {
   return null;
 }
 
-export function captureSteamUiGameContext(): RunningSession | null {
-  const session = getRouteSteamGameSession() ?? getFocusedSteamGameSession();
-  if (session) {
-    if (
-      lastSteamUiGameContext?.appID !== session.appID ||
-      lastSteamUiGameContext?.name !== session.name ||
-      lastSteamUiGameContext?.source !== session.source
-    ) {
-      log(
-        "debug",
-        `QAM context captured: ${describeSteamGameSession(session)}`,
-        "qam_context",
-        session.name
-      );
-    }
-    lastSteamUiGameContext = session;
-    lastSteamUiGameContextCapturedAt = Date.now();
-  }
-  return session;
-}
-
-export function startBoundedSteamUiGameContextCapture(
-  capture: () => unknown = captureSteamUiGameContext,
-): () => void {
-  let samples = 1;
-  capture();
-  const intervalID = globalThis.setInterval(() => {
-    capture();
-    samples += 1;
-    if (samples >= STEAM_UI_CONTEXT_CAPTURE_SAMPLES) {
-      globalThis.clearInterval(intervalID);
-    }
-  }, STEAM_UI_CONTEXT_CAPTURE_INTERVAL_MS);
-  return () => globalThis.clearInterval(intervalID);
-}
-
-export function getRecentSteamUiGameContext(): RunningSession | null {
-  if (!lastSteamUiGameContext) {
-    return null;
-  }
-  if (Date.now() - lastSteamUiGameContextCapturedAt > STEAM_UI_GAME_CONTEXT_TTL_MS) {
-    return null;
-  }
-  return { ...lastSteamUiGameContext, source: "cached" };
-}
-
 export function getPreferredSteamGameSession(): RunningSession | null {
   return (
-    captureSteamUiGameContext() ??
-    getRecentSteamUiGameContext() ??
+    getRouteSteamGameSession() ??
+    getFocusedSteamGameSession() ??
     getMainRunningSession()
   );
 }
@@ -435,8 +384,8 @@ export function findScrollableParent(element: HTMLElement | null): HTMLElement |
   return null;
 }
 
-export function resetQuickAccessScroll(container: HTMLElement | null, reason = "qam_open") {
-  window.requestAnimationFrame(() => {
+export function resetQuickAccessScroll(container: HTMLElement | null, reason = "qam_open"): () => void {
+  const frame = window.requestAnimationFrame(() => {
     const scrollable = findScrollableParent(container);
     const beforeTop = scrollable?.scrollTop ?? -1;
     const beforeContainerTop = container?.getBoundingClientRect?.().top ?? -1;
@@ -463,6 +412,7 @@ export function resetQuickAccessScroll(container: HTMLElement | null, reason = "
       "qam_scroll"
     );
   });
+  return () => window.cancelAnimationFrame(frame);
 }
 
 export function getAutoSyncStatusBounds() {
