@@ -94,6 +94,34 @@ it("lets direct-child, sibling, and descendant Steam theme selectors reach the f
 });
 
 
+it.each([
+  { state: "checking", status: "checking", tone: "info", active: true, pulsing: true, transferring: false, problem: false },
+  { state: "backup", status: "backing_up", tone: "info", active: true, pulsing: true, transferring: true, problem: false },
+  { state: "waiting conflict", status: "conflict", tone: "warning", active: true, pulsing: false, transferring: false, problem: true },
+  { state: "idle", status: "has_backup", tone: "success", active: false, pulsing: false, transferring: false, problem: false },
+] as const)("styles a $state row like Steam's Cloud row", async ({ status, tone, active, pulsing, transferring, problem }) => {
+  await render(createElement(GameDetailsStatusRow, { appID: "100", model: { ...model, status, tone, active }, statusSurface: surface, suppressed: false }));
+  const row = host.querySelector('[data-sdh-ludusavi-status-row="true"]')!;
+  // The fallback and theme style sheets read the attributes; Steam's own style sheet reads the classes.
+  expect(row.getAttribute("data-sdh-ludusavi-pulsing")).toBe(String(pulsing));
+  expect(row.getAttribute("data-sdh-ludusavi-transferring")).toBe(String(transferring));
+  expect(row.querySelector(".native-status-active") !== null).toBe(pulsing);
+  expect(row.querySelector(".native-status-uploading") !== null).toBe(transferring);
+  expect(row.classList.contains("native-status-problem")).toBe(problem);
+});
+
+it("replaces fallback styles left by an older plugin version", async () => {
+  const stale = document.createElement("style");
+  stale.id = "sdh-ludusavi-status-fallback-style";
+  stale.textContent = ".stale {}";
+  document.head.appendChild(stale);
+  await render(pluginRow());
+  const sheets = document.querySelectorAll("#sdh-ludusavi-status-fallback-style");
+  expect(sheets).toHaveLength(1);
+  expect(sheets[0].textContent).not.toContain(".stale");
+  expect(sheets[0].textContent).toContain('[data-sdh-ludusavi-pulsing="true"]');
+});
+
 it("keeps native Cloud controls mounted and authoritative even when a theme hides them", async () => {
   const activate = vi.fn(); let mounts = 0; let unmounts = 0;
   function NativeCloud() {

@@ -318,7 +318,13 @@ describe("game details status selection", () => {
       snapshot: snapshot({ games: null, trackingReadiness: "failed" }),
       appID: "100", gameName: "Fixture", canonicalGameName: "Fixture", eligibility: "eligible",
     });
-    expect(failed.kind).toBe("unavailable");
+    expect(failed).toMatchObject({ kind: "unavailable", status: "error", tone: "error", active: false });
+
+    const loading = selectGameDetailsStatus({
+      snapshot: snapshot({ games: null, trackingReadiness: "cold" }),
+      appID: "100", gameName: "Fixture", canonicalGameName: "Fixture", eligibility: "eligible",
+    });
+    expect(loading).toMatchObject({ kind: "loading", status: "checking", tone: "info", active: true });
 
     const localFailure = selectGameDetailsStatus({
       snapshot: snapshot({ autoSyncObservations: {
@@ -424,7 +430,7 @@ describe("game details status selection", () => {
       snapshot: snapshot({ settings: { ...settings, auto_sync_enabled: false } }),
       appID: "100", gameName: "Fixture", canonicalGameName: "Fixture", eligibility: "eligible",
     });
-    expect(disabled).toMatchObject({ kind: "auto_sync_disabled", status: "game_sync_disabled", tone: "warning", active: false });
+    expect(disabled).toMatchObject({ kind: "auto_sync_disabled", status: "game_sync_disabled", tone: "info", active: false });
   });
 
   it("honors fresh missing-backup inventory unless a local result is newer", () => {

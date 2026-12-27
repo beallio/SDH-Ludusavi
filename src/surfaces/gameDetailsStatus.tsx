@@ -16,7 +16,7 @@ const GAME_DETAILS_ROUTE = "/library/app/:appid";
 // update an already-mounted details page without a navigation.
 const GAME_DETAILS_ROUTE_REPLACEMENT_GRACE_MS = 2_500;
 // Bump when an existing route wrapper cannot render the newest status-row contract.
-const GAME_DETAILS_ROUTE_RENDER_VERSION = 27;
+const GAME_DETAILS_ROUTE_RENDER_VERSION = 28;
 const PAINT_SUPPRESSED_MARKER = "data-sdh-ludusavi-paint-suppressed";
 const paintMeasurements = new WeakSet<Node>();
 
@@ -419,6 +419,9 @@ export function GameDetailsStatusRow({ appID, model, statusSurface, suppressed, 
   const status = model.status ?? "unknown";
   const value = model.label.startsWith("Ludusavi: ") ? model.label.slice("Ludusavi: ".length) : model.label;
   const problem = model.tone === "warning" || model.tone === "error";
+  // Steam pulses the icon for all running work, but turns the text blue only for transfers.
+  const pulsing = model.active && !problem;
+  const transferring = pulsing && status !== "checking";
   const svg = nativeIconSvgForAutoSyncStatus(status, classes.iconSvg);
   return createElement("div", {
     ref: setElement,
@@ -429,19 +432,20 @@ export function GameDetailsStatusRow({ appID, model, statusSurface, suppressed, 
     "data-sdh-ludusavi-status-row": "true",
     "data-sdh-ludusavi-status-appid": appID,
     "data-sdh-ludusavi-tone": model.tone,
-    "data-sdh-ludusavi-active": String(model.active),
+    "data-sdh-ludusavi-pulsing": String(pulsing),
+    "data-sdh-ludusavi-transferring": String(transferring),
     "data-sdh-ludusavi-paint-suppressed": String(suppressed),
     style: nativeOccupied ? { display: "none" } : detailsRowPaintStyle(suppressed),
   },
   createElement("span", {
     "aria-hidden": true,
-    className: `${classes.icon}${model.active ? ` ${classes.syncing}` : ""}`,
+    className: `${classes.icon}${pulsing ? ` ${classes.syncing}` : ""}`,
     "data-sdh-ludusavi-status-icon": "true",
     dangerouslySetInnerHTML: { __html: svg },
   }),
   createElement("span", { className: classes.label, "data-sdh-ludusavi-status-label": "true" },
     "Ludusavi: ",
-    createElement("span", { className: model.active && !problem ? classes.activeValue : undefined }, value),
+    createElement("span", { className: transferring ? classes.activeValue : undefined }, value),
   ));
 }
 
