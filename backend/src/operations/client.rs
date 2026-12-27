@@ -62,6 +62,15 @@ impl Runner {
     }
 }
 
+/// How a backup command treats Ludusavi's daily manifest update when a saved manifest exists.
+#[derive(Clone, Copy)]
+pub(super) enum ManifestUpdate {
+    /// Update when due, but continue with the saved manifest if that fails.
+    Try,
+    /// Never use the network, for example while a game is paused.
+    Skip,
+}
+
 pub(super) struct LudusaviClient {
     pub(super) processes: Arc<ProcessManager>,
     pub(super) runner: Runner,
@@ -250,16 +259,37 @@ impl LudusaviClient {
         Ok(version)
     }
 
-    pub(super) fn backup_preview(&self, game: Option<&str>) -> Result<Value, String> {
-        let mut args = vec![
-            "backup".to_owned(),
-            "--preview".to_owned(),
-            "--force".to_owned(),
-        ];
-        if let Some(game) = game {
-            args.push(game.to_owned());
-        }
+    /// Preview every game. This keeps Ludusavi's strict manifest handling: with either update
+    /// flag, an unreadable manifest counts as empty and would clear the game list.
+    pub(super) fn backup_preview_all(&self) -> Result<Value, String> {
+        let args = ["backup", "--preview", "--force"].map(str::to_owned);
         self.json(&args, OPERATION_TIMEOUT)
+    }
+
+    pub(super) fn backup_preview(
+        &self,
+        game: &str,
+        update: ManifestUpdate,
+    ) -> Result<Value, String> {
+        let args = self.game_backup_args(update, &["--preview", "--force", game]);
+        self.json(&args, OPERATION_TIMEOUT)
+    }
+
+    fn game_backup_args(&self, update: ManifestUpdate, args: &[&str]) -> Vec<String> {
+        let flag = match update {
+            ManifestUpdate::Try => "--try-manifest-update",
+            ManifestUpdate::Skip => "--no-manifest-update",
+        };
+        // Without a saved manifest, the first download must succeed or report its error.
+        self.native_config
+            .join("manifest.yaml")
+            .is_file()
+            .then_some(flag)
+            .into_iter()
+            .chain(["backup"])
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect()
     }
 
     pub(super) fn backups(&self, game: Option<&str>) -> Result<Value, String> {
@@ -270,12 +300,8 @@ impl LudusaviClient {
         self.json(&args, BACKUPS_TIMEOUT)
     }
 
-    pub(super) fn backup(&self, game: &str, preview: bool) -> Result<Value, String> {
-        let mut args = vec!["backup".to_owned()];
-        if preview {
-            args.push("--preview".to_owned());
-        }
-        args.extend(["--force".to_owned(), game.to_owned()]);
+    pub(super) fn backup(&self, game: &str) -> Result<Value, String> {
+        let args = self.game_backup_args(ManifestUpdate::Try, &["--force", game]);
         self.json(&args, OPERATION_TIMEOUT)
     }
 
@@ -287,6 +313,7 @@ impl LudusaviClient {
         args.extend(["--force".to_owned(), game.to_owned()]);
         self.json(&args, OPERATION_TIMEOUT)
     }
+    /// Back up while the game is paused at launch.
     pub(super) fn backup_cancellable(
         &self,
         game: &str,
@@ -294,7 +321,7 @@ impl LudusaviClient {
         completion: &mut ProcessGroupCompletion,
     ) -> Result<Value, String> {
         self.json_cancellable(
-            &["backup".to_owned(), "--force".to_owned(), game.to_owned()],
+            &self.game_backup_args(ManifestUpdate::Skip, &["--force", game]),
             OPERATION_TIMEOUT,
             Some(&cancellation),
             completion,
