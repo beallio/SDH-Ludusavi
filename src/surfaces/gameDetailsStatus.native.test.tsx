@@ -353,6 +353,36 @@ it("keeps a visible row on a leaving page that Steam excludes from hit testing, 
   expect(isVisibleStatusBand(fixture.row, true)).toBe(false);
 });
 
+it("claims an exit status while Steam fades the page in, and rechecks the row when the fade ends", async () => {
+  const view = { setContext: vi.fn(), sync: vi.fn(), destroy: vi.fn(), clearShowTimeout: vi.fn() };
+  const statusSurface = createAutoSyncStatusSurface(view, createLudusaviStateStore());
+  const releasePage = statusSurface.registerDetailsPage("100");
+  const fade = { transitionProperty: "opacity", playState: "running" };
+  host.style.opacity = "0";
+  host.getAnimations = () => [fade as unknown as Animation];
+  try {
+    statusSurface.publish("backing_up", {
+      source: "lifecycle_exit", lifecycle: "lifecycle_exit", generation: 31,
+      gameName: "Fixture", appID: "100", tracked: true,
+    });
+    await render(createElement(GameDetailsStatusRow, { appID: "100", model, statusSurface, suppressed: false }));
+    expect(statusSurface.shouldDetailsRowYield("100")).toBe(false);
+    expect(view.sync).toHaveBeenLastCalledWith(expect.objectContaining({ visible: false }));
+
+    // The page stayed invisible, so the strip must take over.
+    fade.playState = "finished";
+    await act(async () => {
+      host.dispatchEvent(new (window as unknown as { Event: typeof Event }).Event("transitionend", { bubbles: true }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(statusSurface.shouldDetailsRowYield("100")).toBe(true);
+    expect(view.sync).toHaveBeenLastCalledWith(expect.objectContaining({ visible: true }));
+  } finally {
+    releasePage();
+    statusSurface.dispose();
+  }
+});
+
 it("rejects a painted child inside an otherwise transparent covering branch", () => {
   const fixture = footerPaintFixture();
   const paint = document.createElement("div");

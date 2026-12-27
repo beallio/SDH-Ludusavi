@@ -54,15 +54,12 @@ const FALLBACK_STATUS_CSS = `
 }
 :where([data-sdh-ludusavi-status-icon="true"]) {
   height: 16px;
-  display: inline-flex;
-  align-items: center;
-  margin-inline-end: 8px;
   color: #dcdedf;
 }
 :where([data-sdh-ludusavi-status-icon="true"] svg) {
   width: 16px;
   height: 16px;
-  display: block;
+  margin: 0 8px 4px;
 }
 @keyframes sdh-ludusavi-native-syncing {
   0%, 100% { color: #dcdedf; }

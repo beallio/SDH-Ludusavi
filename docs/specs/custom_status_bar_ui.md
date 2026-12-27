@@ -367,6 +367,13 @@ or painting a transparent frame. There is no footer-class or theme-name exemptio
 Steam sets `pointer-events: none` on a game page that is leaving, which removes the row
 from hit testing. The hit test is skipped in that state, so the row keeps ownership until
 the page fades out and the fallback strip does not flash.
+Steam also fades a new game page in with an opacity transition. While a page ancestor runs
+that transition, the row takes ownership and appears together with its page. The end of the
+transition rechecks the row, so the strip still takes over when the row is hidden or covered.
+
+The fallback stylesheet must repeat Steam's own icon and label rules, not add to them: it is
+also present when Steam supplies the native classes. The icon is 16 pixels with 8 pixels on
+each side and a 4 pixel bottom margin, like the Steam Cloud row.
 
 The existing row intersection, theme visibility, ancestor clipping, and full-label
 overflow guards remain in force. Footer and overlay body mutations plus external
