@@ -106,7 +106,7 @@ backend/
 src/
 tests/
 scripts/check_tdd.sh
-docs/specs/
+docs/releases/
 .github/workflows/
 ```
 
@@ -117,7 +117,7 @@ Directory purposes:
 - `src/`: TypeScript frontend source.
 - `tests/`: automated tests.
 - `scripts/`: local enforcement and maintenance scripts.
-- `docs/specs/`: durable behavior or interface specifications.
+- `docs/releases/`: authored user-facing release notes; durable technical specifications live in `DEVELOPMENT.md`.
 - `.github/workflows/`: CI workflow definitions when present.
 
 `AGENTS.md` is the only generated agent instruction file. Do not create
@@ -395,7 +395,7 @@ Every project must include:
 README.md
 DEVELOPMENT.md
 docs/
-docs/specs/
+docs/releases/
 ```
 
 README must contain:
@@ -425,7 +425,7 @@ for someone who plays games on a Steam Deck and has never seen the source.
   devices. Internal measurements are not.
 - State weakened guarantees and unproven areas plainly rather than omitting them. Honesty
   about limits is part of the voice, not an exception to it.
-- Technical detail belongs in maintained specifications and commit history. Do not
+- Technical detail belongs in `DEVELOPMENT.md` and commit history. Do not
   duplicate it in user-facing release notes.
 
 The published GitHub release body is generated from this file, so a rewrite after publishing
