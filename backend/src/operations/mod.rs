@@ -32,6 +32,7 @@ use unicode_casefold::UnicodeCaseFold;
 use crate::{
     history::valid_history_entry,
     lifecycle::{RestorePreview, classify_restore_change},
+    mount_watcher::MountGeneration,
     persistence::{StateLock, read_object, write_json_atomic},
 };
 
@@ -124,6 +125,7 @@ struct Registry {
     ids: BTreeMap<String, String>,
     installed_app_ids: Option<String>,
     config_marker: Option<i64>,
+    seen_mount_generation: u64,
 }
 
 impl Registry {
@@ -188,11 +190,13 @@ impl Registry {
         target_ids: Option<&str>,
         target_marker: Option<i64>,
         marker_failed: bool,
+        current_mount_generation: u64,
     ) -> bool {
         !self.games.is_empty()
             && target_ids.is_none_or(|ids| self.installed_app_ids.as_deref() == Some(ids))
             && !marker_failed
             && self.config_marker == target_marker
+            && self.seen_mount_generation == current_mount_generation
     }
 
     fn matching_game(&self, name: &str, app_id: Option<&str>) -> Option<Game> {
@@ -256,6 +260,7 @@ pub struct LudusaviOperations {
     history: Mutex<Value>,
     client: Mutex<Option<Arc<LudusaviClient>>>,
     processes: Arc<ProcessManager>,
+    mount_generation: Arc<MountGeneration>,
     operation_lock: Mutex<()>,
     status: Mutex<OperationStatus>,
 }
@@ -276,9 +281,34 @@ impl LudusaviOperations {
             history: Mutex::new(history),
             client: Mutex::new(None),
             processes: Arc::new(ProcessManager::default()),
+            mount_generation: Arc::new(MountGeneration::default()),
             operation_lock: Mutex::new(()),
             status: Mutex::new(OperationStatus::default()),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mount_generation(&self) -> &Arc<MountGeneration> {
+        &self.mount_generation
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn seen_mount_generation(&self) -> u64 {
+        lock(&self.registry).seen_mount_generation
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn current_refresh_result(&self) -> Value {
+        self.refresh_result(None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_for_mount(&self) -> Result<Value, OperationError> {
+        let target_marker = self.config_marker().ok();
+        self.run_operation("refresh", None, || {
+            self.refresh_statuses(None, target_marker)
+        })?;
+        Ok(self.refresh_result(None))
     }
 
     pub fn cancel_processes(&self) {
@@ -302,9 +332,17 @@ impl LudusaviOperations {
         app_id: Option<&str>,
     ) -> Result<Option<Value>, OperationError> {
         self.ensure_registry()?;
-        Ok(lock(&self.registry)
-            .matching_game(name, app_id)
-            .map(|game| game.to_value()))
+        if let Some(game) = lock(&self.registry).matching_game(name, app_id) {
+            return Ok(Some(game.to_value()));
+        }
+        if lock(&self.registry).seen_mount_generation != self.mount_generation.current() {
+            let marker = self.config_marker().ok();
+            self.run_operation("refresh", None, || self.refresh_statuses(None, marker))?;
+            return Ok(lock(&self.registry)
+                .matching_game(name, app_id)
+                .map(|game| game.to_value()));
+        }
+        Ok(None)
     }
 
     pub(crate) fn start_recency(&self, name: &str) -> Result<Value, OperationError> {
@@ -453,7 +491,12 @@ impl LudusaviOperations {
         };
         let target_marker = self.config_marker();
         let marker_failed = target_marker.is_err();
-        lock(&self.registry).is_current(target_ids.as_deref(), target_marker.ok(), marker_failed)
+        lock(&self.registry).is_current(
+            target_ids.as_deref(),
+            target_marker.ok(),
+            marker_failed,
+            self.mount_generation.current(),
+        )
     }
 
     pub fn refresh_games(&self, force: bool, app_ids: Option<&str>) -> Value {
@@ -463,16 +506,16 @@ impl LudusaviOperations {
             Ok(marker) => (Some(marker), false),
             Err(_) => (None, true),
         };
+        let current_mount_generation = self.mount_generation.current();
         let needs_refresh = {
             let registry = lock(&self.registry);
             force
-                || registry.games.is_empty()
-                || normalized_ids
-                    .as_ref()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|ids| registry.installed_app_ids.as_deref() != Some(ids))
-                || marker_failed
-                || registry.config_marker != target_marker
+                || !registry.is_current(
+                    normalized_ids.as_ref().and_then(Option::as_deref),
+                    target_marker,
+                    marker_failed,
+                    current_mount_generation,
+                )
         };
         if !needs_refresh {
             return self.refresh_result(None);
@@ -779,6 +822,7 @@ impl LudusaviOperations {
         installed_ids: Option<String>,
         marker: Option<i64>,
     ) -> Result<(), String> {
+        let sampled_mount_generation = self.mount_generation.current();
         let client = self.client()?;
         let (preview, backups) = thread::scope(|scope| {
             let preview = scope.spawn(|| client.backup_preview_all());
@@ -825,7 +869,7 @@ impl LudusaviOperations {
         }
         let reload_aliases = marker.is_none() || lock(&self.registry).aliases_marker != marker;
         let aliases = reload_aliases.then(|| client.aliases());
-        {
+        let previous_seen = {
             let mut registry = lock(&self.registry);
             registry.games = games
                 .into_iter()
@@ -848,8 +892,15 @@ impl LudusaviOperations {
                 registry.installed_app_ids = Some(installed_ids);
             }
             registry.config_marker = marker;
+            let previous_seen = registry.seen_mount_generation;
+            registry.seen_mount_generation = sampled_mount_generation;
+            previous_seen
+        };
+        if let Err(error) = self.save_cache() {
+            lock(&self.registry).seen_mount_generation = previous_seen;
+            return Err(error);
         }
-        self.save_cache()
+        Ok(())
     }
 
     fn current_marker_snapshot_if_registry_current(&self) -> Option<ConfigMarkerSnapshot> {
@@ -1544,11 +1595,12 @@ mod tests {
         }))
         .unwrap();
         let registry = Registry::load(&cache);
-        assert!(registry.is_current(Some("300,413150"), Some(12345), false));
-        assert!(!registry.is_current(Some("300"), Some(12345), false));
-        assert!(!registry.is_current(None, Some(12346), false));
-        assert!(!registry.is_current(None, Some(12345), true));
-        assert!(!Registry::default().is_current(None, Some(12345), false));
+        assert!(registry.is_current(Some("300,413150"), Some(12345), false, 0));
+        assert!(!registry.is_current(Some("300"), Some(12345), false, 0));
+        assert!(!registry.is_current(None, Some(12346), false, 0));
+        assert!(!registry.is_current(None, Some(12345), true, 0));
+        assert!(!registry.is_current(Some("300,413150"), Some(12345), false, 1));
+        assert!(!Registry::default().is_current(None, Some(12345), false, 0));
     }
 
     #[test]
@@ -1913,6 +1965,12 @@ esac
         operations.refresh_games(true, None);
         assert!(operations.is_game_cache_current(Some("42,43")));
 
+        // Mount-triggered refresh with None also preserves stored installed_app_ids.
+        operations.mount_generation().record_change(true);
+        assert!(!operations.is_game_cache_current(Some("42,43")));
+        operations.refresh_for_mount().unwrap();
+        assert!(operations.is_game_cache_current(Some("42,43")));
+
         // External config, manifest, or cache changes invalidate currency and trigger a scan.
         for file in ["config.yaml", "manifest.yaml", "cache.yaml"] {
             bump_mtime(&config_dir.join(file), 2);
@@ -2046,5 +2104,268 @@ esac
             !fail_ops.is_game_cache_current(Some("42,43")),
             "failed targeted refresh must leave cache stale"
         );
+    }
+
+    fn count_full_preview_calls(call_log: &std::path::Path) -> usize {
+        std::fs::read_to_string(call_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "backup --preview --force --api")
+            .count()
+    }
+
+    #[test]
+    fn mount_generation_bump_invalidates_cache_and_resets_on_full_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let (operations, _, call_log) = setup_refresh_cache_fixture(directory.path(), "");
+
+        operations.refresh_games(false, Some("42,43"));
+        assert!(operations.is_game_cache_current(Some("42,43")));
+        let initial_scans = count_full_preview_calls(&call_log);
+        assert_eq!(initial_scans, 1);
+
+        // Add bumps generation -> stale -> full scan -> cached again.
+        operations.mount_generation().record_change(true);
+        assert!(!operations.is_game_cache_current(Some("42,43")));
+        let refreshed = operations.refresh_games(false, None);
+        assert_eq!(refreshed["dependency_error"], json!(null));
+        assert_eq!(count_full_preview_calls(&call_log), 2);
+        assert!(operations.is_game_cache_current(Some("42,43")));
+
+        // Second call hits the cache without running Ludusavi again.
+        operations.refresh_games(false, None);
+        assert_eq!(count_full_preview_calls(&call_log), 2);
+
+        // Removal also bumps generation -> stale -> next refresh rescans.
+        operations.mount_generation().record_change(false);
+        assert!(!operations.is_game_cache_current(Some("42,43")));
+        operations.refresh_games(false, None);
+        assert_eq!(count_full_preview_calls(&call_log), 3);
+        assert!(operations.is_game_cache_current(Some("42,43")));
+    }
+
+    #[test]
+    fn manual_backup_targeted_refresh_does_not_clear_pending_mount_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_yaml = directory.path().join("cfg/cache.yaml");
+        let touch_cache = format!(
+            "touch -d '+2 seconds' \"{}\" 2>/dev/null || : > \"{}\"",
+            cache_yaml.display(),
+            cache_yaml.display()
+        );
+        let (operations, _, call_log) = setup_refresh_cache_fixture(directory.path(), &touch_cache);
+
+        operations.refresh_games(true, Some("42,43"));
+        assert!(operations.is_game_cache_current(Some("42,43")));
+        let scans_before = count_full_preview_calls(&call_log);
+
+        operations.mount_generation().record_change(true);
+        let backup = operations.force_backup("Hades").unwrap();
+        assert_eq!(backup["status"], "backed_up");
+        assert!(
+            !operations.is_game_cache_current(Some("42,43")),
+            "targeted refresh after manual backup must not mark mount generation seen"
+        );
+
+        operations.refresh_games(false, None);
+        assert_eq!(count_full_preview_calls(&call_log), scans_before + 1);
+        assert!(operations.is_game_cache_current(Some("42,43")));
+    }
+
+    #[test]
+    fn mount_generation_bumped_during_full_scan_leaves_cache_stale() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_yaml = config_dir.join("config.yaml");
+        std::fs::write(&config_yaml, "backup: {}\n").unwrap();
+        let scan_entered = directory.path().join("scan.entered");
+        let scan_release = directory.path().join("scan.release");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+case "$*" in
+  "--version") echo "ludusavi 0.31.0" ;;
+  "config path") echo "{config_yaml}" ;;
+  "config show --api") echo '{{"customGames":[]}}' ;;
+  "backup --preview --force --api")
+    : > "{scan_entered}"
+    i=0
+    while [ ! -f "{scan_release}" ] && [ "$i" -lt 300 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    echo '{{"games":{{"Hades":{{"steamId":"1145360","files":{{"/tmp/save.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    ;;
+  "backups --api")
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            config_yaml = config_yaml.display(),
+            scan_entered = scan_entered.display(),
+            scan_release = scan_release.display(),
+        );
+        let operations = Arc::new(setup_operations_with_script(directory.path(), &script));
+        operations.mount_generation().record_change(true);
+
+        let worker_ops = Arc::clone(&operations);
+        let entered = scan_entered.clone();
+        let release = scan_release.clone();
+        let bumper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !entered.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(entered.exists(), "full scan did not enter preview");
+            worker_ops.mount_generation().record_change(true);
+            std::fs::write(&release, b"go").unwrap();
+        });
+
+        let result = operations.refresh_games(false, Some("42"));
+        bumper.join().unwrap();
+        assert_eq!(result["dependency_error"], json!(null));
+        assert_eq!(operations.seen_mount_generation(), 1);
+        assert_eq!(operations.mount_generation().current(), 2);
+        assert!(
+            !operations.is_game_cache_current(Some("42")),
+            "mount event during full scan must keep cache stale"
+        );
+    }
+
+    #[test]
+    fn failed_full_scan_does_not_mark_mount_generation_seen() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_yaml = config_dir.join("config.yaml");
+        std::fs::write(&config_yaml, "backup: {}\n").unwrap();
+        let fail_flag = directory.path().join("fail_scan");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+case "$*" in
+  "--version") echo "ludusavi 0.31.0" ;;
+  "config path") echo "{config_yaml}" ;;
+  "config show --api") echo '{{"customGames":[]}}' ;;
+  "backup --preview --force --api")
+    [ -f "{fail_flag}" ] && exit 1
+    echo '{{"games":{{"Hades":{{"steamId":"1145360","files":{{"/tmp/save.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    ;;
+  "backups --api")
+    echo '{{"games":{{"Hades":{{"backupPath":"/backups/Hades","backups":[{{"name":"b1","when":"2026-10-01T00:00:00Z"}}]}}}}}}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            config_yaml = config_yaml.display(),
+            fail_flag = fail_flag.display(),
+        );
+        let operations = setup_operations_with_script(directory.path(), &script);
+        operations.refresh_games(true, Some("42"));
+        assert!(operations.is_game_cache_current(Some("42")));
+
+        std::fs::write(&fail_flag, b"1").unwrap();
+        operations.mount_generation().record_change(true);
+        let failed = operations.refresh_games(false, None);
+        assert!(failed["dependency_error"].is_string());
+        assert_eq!(operations.seen_mount_generation(), 0);
+        assert!(!operations.is_game_cache_current(Some("42")));
+    }
+
+    #[test]
+    fn zero_detected_games_mount_refresh_runs_once_and_marks_generation_seen() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_yaml = config_dir.join("config.yaml");
+        std::fs::write(&config_yaml, "backup: {}\n").unwrap();
+        let call_log = directory.path().join("calls.log");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  "--version") echo "ludusavi 0.31.0" ;;
+  "config path") echo "{config_yaml}" ;;
+  "config show --api") echo '{{"customGames":[]}}' ;;
+  "backup --preview --force --api"|"backups --api") echo '{{"games":{{}}}}' ;;
+  *) exit 2 ;;
+esac
+"#,
+            log = call_log.display(),
+            config_yaml = config_yaml.display(),
+        );
+        let operations = setup_operations_with_script(directory.path(), &script);
+        operations.mount_generation().record_change(true);
+
+        let result = operations.refresh_for_mount().unwrap();
+        assert_eq!(result["games"], json!([]));
+        assert_eq!(result["dependency_error"], json!(null));
+        assert_eq!(count_full_preview_calls(&call_log), 1);
+        assert_eq!(operations.seen_mount_generation(), 1);
+    }
+
+    #[test]
+    fn matching_lifecycle_game_refreshes_only_when_unmatched_and_mount_stale() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_yaml = config_dir.join("config.yaml");
+        std::fs::write(&config_yaml, "backup: {}\n").unwrap();
+        let sd_present = directory.path().join("sd_present");
+        let call_log = directory.path().join("calls.log");
+        let script = format!(
+            r#"
+if [ "$1" = run ]; then shift 2; fi
+if [ "$1" = --config ]; then shift 2; fi
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  "--version") echo "ludusavi 0.31.0" ;;
+  "config path") echo "{config_yaml}" ;;
+  "config show --api") echo '{{"customGames":[]}}' ;;
+  "backup --preview --force --api")
+    if [ -f "{sd_present}" ]; then
+      echo '{{"games":{{"Hades":{{"steamId":"1145360","files":{{"/tmp/h.dat":{{"bytes":4,"decision":"Processed"}}}}}},"Celeste":{{"steamId":"504230","files":{{"/tmp/c.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    else
+      echo '{{"games":{{"Hades":{{"steamId":"1145360","files":{{"/tmp/h.dat":{{"bytes":4,"decision":"Processed"}}}}}}}}}}'
+    fi
+    ;;
+  "backups --api")
+    echo '{{"games":{{"Hades":{{"backups":[{{"name":"b1"}}]}},"Celeste":{{"backups":[{{"name":"b1"}}]}}}}}}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            log = call_log.display(),
+            config_yaml = config_yaml.display(),
+            sd_present = sd_present.display(),
+        );
+        let operations = setup_operations_with_script(directory.path(), &script);
+        operations.refresh_games(true, Some("1145360"));
+        assert_eq!(count_full_preview_calls(&call_log), 1);
+
+        // Mount an SD card with Celeste.
+        std::fs::write(&sd_present, b"1").unwrap();
+        operations.mount_generation().record_change(true);
+
+        // Already-known internal game matches immediately without rescanning.
+        let hades = operations
+            .matching_lifecycle_game("Hades", Some("1145360"))
+            .unwrap();
+        assert_eq!(hades.unwrap()["name"], "Hades");
+        assert_eq!(count_full_preview_calls(&call_log), 1);
+
+        // Unmatched SD-card game triggers one full scan while mount generation is stale.
+        let celeste = operations
+            .matching_lifecycle_game("Celeste", Some("504230"))
+            .unwrap();
+        assert_eq!(celeste.unwrap()["name"], "Celeste");
+        assert_eq!(count_full_preview_calls(&call_log), 2);
+        assert_eq!(operations.seen_mount_generation(), 1);
     }
 }
