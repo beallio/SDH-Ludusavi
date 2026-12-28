@@ -507,4 +507,111 @@ describe("SettingsMutationRuntime", () => {
 
     expect(store.getSnapshot().settings?.sync_disabled_games).toEqual(["A"]);
   });
+
+  it("exposes generic updateSetting(patch) for optimistic updates and selected_game rollback", async () => {
+    const store = createLudusaviStateStore();
+    const runtime = createSettingsMutationRuntime();
+    const rpc = await import("../api/ludusaviRpc");
+    const notifyFailure = vi.fn();
+
+    runtime.applySettings(store, {
+      auto_sync_enabled: false,
+      selected_game: "Hades",
+      sync_disabled_games: [],
+    } as any);
+    store.setDisplayedGame("Hades");
+
+    const controller = runtime.createController({
+      ludusaviStore: store,
+      notifyFailure,
+    });
+
+    vi.mocked(rpc.updateSettingsCall)
+      .mockResolvedValueOnce({
+        auto_sync_enabled: true,
+        selected_game: "Hades",
+        sync_disabled_games: [],
+      } as any)
+      .mockRejectedValueOnce(new Error("save failed"))
+      .mockResolvedValueOnce({
+        auto_sync_enabled: true,
+        selected_game: "Celeste",
+        sync_disabled_games: [],
+      } as any);
+
+    await controller.updateSetting({ kind: "auto_sync", enabled: true });
+    expect(store.getSnapshot().settings?.auto_sync_enabled).toBe(true);
+
+    const failedSelect = controller.updateSetting({
+      kind: "selected_game",
+      game_name: "Celeste",
+    });
+    expect(store.getSnapshot().selectedGame).toBe("Celeste");
+    expect(store.getSnapshot().settings?.selected_game).toBe("Hades");
+
+    await failedSelect;
+    expect(store.getSnapshot().selectedGame).toBe("Hades");
+    expect(store.getSnapshot().settings?.selected_game).toBe("Hades");
+    expect(notifyFailure).toHaveBeenCalledTimes(1);
+
+    controller.onGameChange("Celeste");
+    await vi.runAllTimersAsync();
+    expect(store.getSnapshot().selectedGame).toBe("Celeste");
+    expect(store.getSnapshot().settings?.selected_game).toBe("Celeste");
+  });
+
+  it("isolates post-dispose queue order and rollback state when a pre-dispose RPC resolves late", async () => {
+    const store = createLudusaviStateStore();
+    const runtime = createSettingsMutationRuntime();
+    const rpc = await import("../api/ludusaviRpc");
+
+    runtime.applySettings(store, { auto_sync_enabled: false } as any);
+    const firstController = runtime.createController({
+      ludusaviStore: store,
+      notifyFailure: vi.fn(),
+    });
+    const secondController = runtime.createController({
+      ludusaviStore: store,
+      notifyFailure: vi.fn(),
+    });
+
+    let resolveFirst: (settings: any) => void = () => {};
+    let resolveSecond: (settings: any) => void = () => {};
+    vi.mocked(rpc.updateSettingsCall)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveSecond = resolve;
+        }),
+      )
+      .mockRejectedValueOnce(new Error("post-dispose fail"))
+      .mockResolvedValueOnce({ debug_logging: false } as any);
+
+    firstController.toggleAutoSync(true);
+    runtime.dispose();
+
+    secondController.toggleNotificationSetting("failures_errors", false);
+    secondController.toggleAutoSync(true);
+    expect(rpc.updateSettingsCall).toHaveBeenCalledTimes(2);
+
+    resolveFirst({ auto_sync_enabled: true } as any);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    secondController.toggleDebugLogging(false);
+    expect(rpc.updateSettingsCall).toHaveBeenCalledTimes(2);
+
+    resolveSecond({
+      auto_sync_enabled: false,
+      notifications: { failures_errors: false },
+    } as any);
+    await vi.runAllTimersAsync();
+
+    expect(store.getSnapshot().settings?.auto_sync_enabled).toBe(false);
+    expect(store.getSnapshot().settings?.debug_logging).toBe(false);
+  });
 });

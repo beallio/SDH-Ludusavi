@@ -1,16 +1,8 @@
 import { SingleDropdownOption } from "@decky/ui";
 
 import { updateSettingsCall } from "../api/ludusaviRpc";
-import {
-  defaultNotificationSettings,
-  defaultSettings,
-  type LudusaviStateStore,
-} from "../state/ludusaviState";
-import type {
-  NotificationSettings,
-  Settings,
-  SettingsPatch,
-} from "../types";
+import { defaultSettings, type LudusaviStateStore } from "../state/ludusaviState";
+import type { NotificationSettings, Settings, SettingsPatch } from "../types";
 import { log, logUiEvent, type LogFieldValue } from "../utils/logging";
 import { isRpcStatus } from "../utils/rpc";
 
@@ -21,10 +13,18 @@ type SettingsMutationControllerOptions = {
   notifyFailure: NotifyFailure;
 };
 
-type QueuedMutation = {
-  patch: SettingsPatch;
+type PatchDescriptor = {
   key: string;
-  sequence: number;
+  setting: string;
+  value: LogFieldValue;
+  gameName?: string;
+  optimistic: (current: Settings) => Partial<Settings>;
+  reconcile: (current: Settings, source: Settings) => Partial<Settings>;
+};
+
+type QueuedTask = {
+  run: () => Promise<void>;
+  done: () => void;
 };
 
 export type SettingsMutationRuntime = ReturnType<typeof createSettingsMutationRuntime>;
@@ -33,152 +33,128 @@ function completeSettings(candidate: Partial<Settings>, base = defaultSettings()
   return {
     ...base,
     ...candidate,
-    sync_disabled_games: [
-      ...(candidate.sync_disabled_games ?? base.sync_disabled_games),
-    ],
-    notifications: {
-      ...base.notifications,
-      ...candidate.notifications,
-    },
+    sync_disabled_games: [...(candidate.sync_disabled_games ?? base.sync_disabled_games)],
+    notifications: { ...base.notifications, ...candidate.notifications },
   };
 }
 
-function mutationKey(patch: SettingsPatch): string {
-  if (patch.kind === "game_sync") return `${patch.kind}:${patch.game_name}`;
-  if (patch.kind === "notification") return `${patch.kind}:${patch.key}`;
-  return patch.kind;
+function mergeDisabledGame(list: readonly string[], gameName: string, disabled: boolean): string[] {
+  const next = new Set(list);
+  if (disabled) next.add(gameName);
+  else next.delete(gameName);
+  return [...next].sort();
 }
 
-function settingKey(patch: SettingsPatch): string {
-  if (patch.kind === "auto_sync") return "auto_sync_enabled";
-  if (patch.kind === "game_sync") return "sync_disabled_games";
-  if (patch.kind === "selected_game") return "selected_game";
-  if (patch.kind === "notification") return `notifications.${String(patch.key)}`;
-  return patch.kind;
+function defineField<T extends LogFieldValue>(spec: {
+  key: string;
+  setting: string;
+  value: T;
+  gameName?: string;
+  read: (source: Settings) => T;
+  project: (current: Settings, value: T) => Partial<Settings>;
+}): PatchDescriptor {
+  return {
+    key: spec.key,
+    setting: spec.setting,
+    value: spec.value,
+    gameName: spec.gameName,
+    optimistic: (current) => spec.project(current, spec.value),
+    reconcile: (current, source) => spec.project(current, spec.read(source)),
+  };
 }
 
-function settingValue(patch: SettingsPatch): LogFieldValue {
-  if (patch.kind === "selected_game") return patch.game_name;
-  if (patch.kind === "update_channel") return patch.channel;
-  return patch.enabled;
+function scalarField<K extends keyof Settings>(
+  key: string,
+  field: K,
+  value: Settings[K] & LogFieldValue,
+): PatchDescriptor {
+  return defineField({
+    key,
+    setting: field,
+    value,
+    read: (source) => source[field] as Settings[K] & LogFieldValue,
+    project: (_current, next) => ({ [field]: next }) as Pick<Settings, K>,
+  });
 }
 
-function applyOptimisticPatch(store: LudusaviStateStore, patch: SettingsPatch): void {
-  if (patch.kind === "auto_sync") {
-    store.setAutoSyncEnabled(patch.enabled);
-  } else if (patch.kind === "game_sync") {
-    store.setGameSyncEnabled(patch.game_name, patch.enabled);
-  } else if (patch.kind === "selected_game") {
-    store.setDisplayedGame(patch.game_name);
-  } else if (patch.kind === "notification") {
-    const current = store.getSnapshot().settings?.notifications ?? defaultNotificationSettings;
-    store.setNotificationSettings({ ...current, [patch.key]: patch.enabled });
-  } else if (patch.kind === "update_channel") {
-    store.setUpdateChannel(patch.channel);
-  } else if (patch.kind === "automatic_update_checks") {
-    store.setAutomaticUpdateChecks(patch.enabled);
-  } else {
-    store.setDebugLogging(patch.enabled);
+function describePatch(patch: SettingsPatch): PatchDescriptor {
+  switch (patch.kind) {
+    case "auto_sync":
+      return scalarField(patch.kind, "auto_sync_enabled", patch.enabled);
+    case "update_channel":
+      return scalarField(patch.kind, "update_channel", patch.channel);
+    case "automatic_update_checks":
+      return scalarField(patch.kind, "automatic_update_checks", patch.enabled);
+    case "debug_logging":
+      return scalarField(patch.kind, "debug_logging", patch.enabled);
+    case "selected_game":
+      return defineField({
+        key: patch.kind,
+        setting: "selected_game",
+        value: patch.game_name,
+        gameName: patch.game_name,
+        read: (source) => source.selected_game,
+        project: (_current, selected_game) => ({ selected_game }),
+      });
+    case "game_sync":
+      return defineField({
+        key: `${patch.kind}:${patch.game_name}`,
+        setting: "sync_disabled_games",
+        value: patch.enabled,
+        gameName: patch.game_name,
+        read: (source) => !source.sync_disabled_games.includes(patch.game_name),
+        project: (current, enabled) => ({
+          sync_disabled_games: mergeDisabledGame(current.sync_disabled_games, patch.game_name, !enabled),
+        }),
+      });
+    case "notification":
+      return defineField({
+        key: `${patch.kind}:${patch.key}`,
+        setting: `notifications.${String(patch.key)}`,
+        value: patch.enabled,
+        read: (source) => source.notifications[patch.key],
+        project: (current, enabled) => ({
+          notifications: { ...current.notifications, [patch.key]: enabled },
+        }),
+      });
   }
 }
 
-function applyPersistedField(
-  store: LudusaviStateStore,
-  patch: SettingsPatch,
-  persisted: Settings,
-): void {
-  if (patch.kind === "auto_sync") {
-    store.setAutoSyncEnabled(persisted.auto_sync_enabled);
-  } else if (patch.kind === "game_sync") {
-    store.setGameSyncEnabled(
-      patch.game_name,
-      !persisted.sync_disabled_games.includes(patch.game_name),
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timeoutID: number;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutID = window.setTimeout(
+      () => reject(new Error("Settings update timed out")),
+      timeoutMs,
     );
-  } else if (patch.kind === "selected_game") {
-    store.patchSettings({ selected_game: persisted.selected_game });
-  } else if (patch.kind === "notification") {
-    const current = store.getSnapshot().settings?.notifications ?? defaultNotificationSettings;
-    store.setNotificationSettings({
-      ...current,
-      [patch.key]: persisted.notifications[patch.key],
-    });
-  } else if (patch.kind === "update_channel") {
-    store.setUpdateChannel(persisted.update_channel);
-  } else if (patch.kind === "automatic_update_checks") {
-    store.setAutomaticUpdateChecks(persisted.automatic_update_checks);
-  } else {
-    store.setDebugLogging(persisted.debug_logging);
-  }
-}
-
-function mergeLateField(
-  current: Settings,
-  patch: SettingsPatch,
-  resolved: Settings,
-): Settings {
-  const merged = completeSettings({}, current);
-  if (patch.kind === "auto_sync") {
-    merged.auto_sync_enabled = resolved.auto_sync_enabled;
-  } else if (patch.kind === "game_sync") {
-    const disabled = new Set(merged.sync_disabled_games);
-    if (resolved.sync_disabled_games.includes(patch.game_name)) disabled.add(patch.game_name);
-    else disabled.delete(patch.game_name);
-    merged.sync_disabled_games = [...disabled].sort();
-  } else if (patch.kind === "selected_game") {
-    merged.selected_game = resolved.selected_game;
-  } else if (patch.kind === "notification") {
-    merged.notifications[patch.key] = resolved.notifications[patch.key];
-  } else if (patch.kind === "update_channel") {
-    merged.update_channel = resolved.update_channel;
-  } else if (patch.kind === "automatic_update_checks") {
-    merged.automatic_update_checks = resolved.automatic_update_checks;
-  } else {
-    merged.debug_logging = resolved.debug_logging;
-  }
-  return merged;
+  });
+  return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timeoutID));
 }
 
 export function createSettingsMutationRuntime() {
-  const settingsQueue: Array<() => Promise<void>> = [];
+  const queue: QueuedTask[] = [];
   const latestSequenceByKey = new Map<string, number>();
-  let settingsProcessing = false;
+  let processing = false;
+  let runtimeGeneration = 0;
   let nextSequence = 0;
   let persistedSettings: Settings | null = null;
   let lastQueuedSelectedGame: string | null = null;
 
-  async function processSettingsQueue() {
-    if (settingsProcessing) return;
-    settingsProcessing = true;
+  async function drainQueue(gen: number) {
+    if (processing) return;
+    processing = true;
     try {
-      while (settingsQueue.length > 0) {
-        const task = settingsQueue.shift();
-        if (task) await task();
+      while (gen === runtimeGeneration && queue.length > 0) {
+        const task = queue.shift()!;
+        try {
+          await task.run();
+        } finally {
+          task.done();
+        }
       }
     } finally {
-      settingsProcessing = false;
+      if (gen === runtimeGeneration) processing = false;
     }
-  }
-
-  function enqueueSettingsUpdate(task: () => Promise<void>) {
-    settingsQueue.push(task);
-    logUiEvent(
-      "settings_update_queued",
-      { queue_depth: settingsQueue.length },
-      "debug",
-      "ui_settings",
-    );
-    void processSettingsQueue();
-  }
-
-  function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-    let timeoutID: number;
-    const timeout = new Promise<never>((_, reject) => {
-      timeoutID = window.setTimeout(
-        () => reject(new Error("Settings update timed out")),
-        timeoutMs,
-      );
-    });
-    return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timeoutID));
   }
 
   function applySettings(store: LudusaviStateStore, nextSettings: Settings) {
@@ -187,108 +163,102 @@ export function createSettingsMutationRuntime() {
     return normalized;
   }
 
-  function syncLastQueuedSelectedGame(selectedGame: string) {
-    lastQueuedSelectedGame = selectedGame;
-  }
-
-  function clearLastQueuedSelectedGame() {
-    lastQueuedSelectedGame = null;
-  }
-
   function createController({
     ludusaviStore,
     notifyFailure,
   }: SettingsMutationControllerOptions) {
-    const isLatest = (mutation: QueuedMutation) =>
-      latestSequenceByKey.get(mutation.key) === mutation.sequence;
-
-    const rollback = (mutation: QueuedMutation) => {
-      const fallback = persistedSettings ?? defaultSettings();
-      applyPersistedField(ludusaviStore, mutation.patch, fallback);
-      if (mutation.patch.kind === "selected_game") {
-        ludusaviStore.setDisplayedGame(fallback.selected_game);
-        lastQueuedSelectedGame = fallback.selected_game;
-      }
+    const storeSettings = () => ludusaviStore.getSnapshot().settings ?? defaultSettings();
+    const applyReconciled = (descriptor: PatchDescriptor, source: Settings) => {
+      ludusaviStore.patchSettings(descriptor.reconcile(storeSettings(), source));
     };
 
-    const execute = async (mutation: QueuedMutation) => {
-      let awaitFailed = false;
-      const originalPromise = updateSettingsCall(mutation.patch)
-        .then((result) => {
-          if (awaitFailed && !isRpcStatus(result)) {
-            const completed = completeSettings(result, persistedSettings ?? defaultSettings());
-            persistedSettings = mergeLateField(
-              persistedSettings ?? defaultSettings(),
-              mutation.patch,
-              completed,
+    const updateSetting = (patch: SettingsPatch): Promise<void> => {
+      const descriptor = describePatch(patch);
+      const gen = runtimeGeneration;
+      const sequence = ++nextSequence;
+      latestSequenceByKey.set(descriptor.key, sequence);
+      logUiEvent(
+        "settings_change_requested",
+        { sequence, setting: descriptor.setting, value: descriptor.value },
+        "info",
+        "ui_settings",
+        descriptor.gameName,
+      );
+      if (patch.kind === "selected_game") {
+        lastQueuedSelectedGame = patch.game_name;
+        ludusaviStore.setDisplayedGame(patch.game_name);
+      } else {
+        ludusaviStore.patchSettings(descriptor.optimistic(storeSettings()));
+      }
+
+      const isLatest = () =>
+        gen === runtimeGeneration && latestSequenceByKey.get(descriptor.key) === sequence;
+
+      const run = async () => {
+        if (gen !== runtimeGeneration) return;
+        let awaitFailed = false;
+        const rpcCall = updateSettingsCall(patch);
+        void rpcCall.then(
+          (result) => {
+            if (!awaitFailed || gen !== runtimeGeneration || isRpcStatus(result)) return;
+            const base = persistedSettings ?? defaultSettings();
+            persistedSettings = completeSettings(
+              descriptor.reconcile(base, completeSettings(result, base)),
+              base,
             );
-            if (isLatest(mutation)) {
-              applyPersistedField(ludusaviStore, mutation.patch, persistedSettings);
-            }
+            if (isLatest()) applyReconciled(descriptor, persistedSettings);
             logUiEvent(
               "settings_change_late_success",
-              { sequence: mutation.sequence, setting: settingKey(mutation.patch) },
+              { sequence, setting: descriptor.setting },
               "info",
               "ui_settings",
             );
-          }
-          return result;
-        })
-        .catch((error) => {
-          if (awaitFailed) log("error", `Late settings failure: ${error}`);
-          throw error;
-        });
-
-      try {
-        const result = await withTimeout(originalPromise, 10_000);
-        if (isRpcStatus(result)) throw new Error(result.message || result.status);
-        persistedSettings = completeSettings(result, persistedSettings ?? defaultSettings());
-        if (isLatest(mutation)) {
-          applyPersistedField(ludusaviStore, mutation.patch, persistedSettings);
-        }
-        logUiEvent(
-          "settings_change_persisted",
-          { sequence: mutation.sequence, setting: settingKey(mutation.patch) },
-          "info",
-          "ui_settings",
+          },
+          (error) => {
+            if (awaitFailed && gen === runtimeGeneration) {
+              log("error", `Late settings failure: ${error}`);
+            }
+          },
         );
-      } catch (error) {
-        awaitFailed = true;
-        if (isLatest(mutation)) {
-          rollback(mutation);
+
+        try {
+          const result = await withTimeout(rpcCall, 10_000);
+          if (gen !== runtimeGeneration) return;
+          if (isRpcStatus(result)) throw new Error(result.message || result.status);
+          persistedSettings = completeSettings(result, persistedSettings ?? defaultSettings());
+          if (isLatest()) applyReconciled(descriptor, persistedSettings);
           logUiEvent(
-            "settings_change_rolled_back",
-            {
-              message: error instanceof Error ? error.message : String(error),
-              sequence: mutation.sequence,
-              setting: settingKey(mutation.patch),
-            },
-            "error",
+            "settings_change_persisted",
+            { sequence, setting: descriptor.setting },
+            "info",
             "ui_settings",
           );
-          notifyFailure(
-            "SDH-Ludusavi settings failed",
-            error instanceof Error ? error.message : String(error),
-          );
+        } catch (error) {
+          awaitFailed = true;
+          if (isLatest()) {
+            const fallback = persistedSettings ?? defaultSettings();
+            applyReconciled(descriptor, fallback);
+            if (patch.kind === "selected_game") {
+              ludusaviStore.setDisplayedGame(fallback.selected_game);
+              lastQueuedSelectedGame = fallback.selected_game;
+            }
+            const message = error instanceof Error ? error.message : String(error);
+            logUiEvent(
+              "settings_change_rolled_back",
+              { message, sequence, setting: descriptor.setting },
+              "error",
+              "ui_settings",
+            );
+            notifyFailure("SDH-Ludusavi settings failed", message);
+          }
         }
-      }
-    };
+      };
 
-    const request = (patch: SettingsPatch) => {
-      const key = mutationKey(patch);
-      const sequence = ++nextSequence;
-      latestSequenceByKey.set(key, sequence);
-      logUiEvent(
-        "settings_change_requested",
-        { sequence, setting: settingKey(patch), value: settingValue(patch) },
-        "info",
-        "ui_settings",
-        patch.kind === "game_sync" || patch.kind === "selected_game"
-          ? patch.game_name
-          : undefined,
-      );
-      applyOptimisticPatch(ludusaviStore, patch);
-      enqueueSettingsUpdate(() => execute({ patch, key, sequence }));
+      return new Promise<void>((done) => {
+        queue.push({ run, done });
+        logUiEvent("settings_update_queued", { queue_depth: queue.length }, "debug", "ui_settings");
+        void drainQueue(gen);
+      });
     };
 
     const onGameChange = (data: SingleDropdownOption | string | null | undefined) => {
@@ -302,44 +272,42 @@ export function createSettingsMutationRuntime() {
         );
         return;
       }
-      const lastQueued = lastQueuedSelectedGame ?? ludusaviStore.getSnapshot().selectedGame;
-      if (value === lastQueued) return;
-      lastQueuedSelectedGame = value;
-      request({ kind: "selected_game", game_name: value });
+      if (value === (lastQueuedSelectedGame ?? ludusaviStore.getSnapshot().selectedGame)) return;
+      void updateSetting({ kind: "selected_game", game_name: value });
     };
 
     return {
+      updateSetting,
       onGameChange,
-      toggleAutoSync: (enabled: boolean) => request({ kind: "auto_sync", enabled }),
+      toggleAutoSync: (enabled: boolean) => updateSetting({ kind: "auto_sync", enabled }),
       toggleGameSync: (gameName: string, enabled: boolean) =>
-        request({ kind: "game_sync", game_name: gameName, enabled }),
+        updateSetting({ kind: "game_sync", game_name: gameName, enabled }),
       toggleAutomaticUpdateChecks: (enabled: boolean) =>
-        request({ kind: "automatic_update_checks", enabled }),
+        updateSetting({ kind: "automatic_update_checks", enabled }),
       toggleNotificationSetting: (key: keyof NotificationSettings, enabled: boolean) =>
-        request({ kind: "notification", key, enabled }),
+        updateSetting({ kind: "notification", key, enabled }),
       toggleUpdateChannel: (enabled: boolean) =>
-        request({
-          kind: "update_channel",
-          channel: enabled ? "development" : "stable",
-        }),
-      toggleDebugLogging: (enabled: boolean) =>
-        request({ kind: "debug_logging", enabled }),
+        updateSetting({ kind: "update_channel", channel: enabled ? "development" : "stable" }),
+      toggleDebugLogging: (enabled: boolean) => updateSetting({ kind: "debug_logging", enabled }),
     };
-  }
-
-  function dispose() {
-    settingsQueue.length = 0;
-    latestSequenceByKey.clear();
-    settingsProcessing = false;
-    persistedSettings = null;
-    lastQueuedSelectedGame = null;
   }
 
   return {
     applySettings,
-    syncLastQueuedSelectedGame,
-    clearLastQueuedSelectedGame,
+    syncLastQueuedSelectedGame: (selectedGame: string) => {
+      lastQueuedSelectedGame = selectedGame;
+    },
+    clearLastQueuedSelectedGame: () => {
+      lastQueuedSelectedGame = null;
+    },
     createController,
-    dispose,
+    dispose: () => {
+      runtimeGeneration++;
+      for (const task of queue.splice(0)) task.done();
+      latestSequenceByKey.clear();
+      processing = false;
+      persistedSettings = null;
+      lastQueuedSelectedGame = null;
+    },
   };
 }
