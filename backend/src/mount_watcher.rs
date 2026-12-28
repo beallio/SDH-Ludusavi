@@ -1,7 +1,18 @@
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicU64, Ordering},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
+
+const ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -80,9 +91,204 @@ pub(crate) fn diff_mounts(previous: &str, current: &str) -> MountDiff {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) struct MountWatcher {
+    stop: Arc<AtomicBool>,
+    stop_signal: OwnedFd,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MountWatcher {
+    #[allow(dead_code)]
+    pub(crate) fn start(
+        mounts_path: &Path,
+        generation: Arc<MountGeneration>,
+        on_add: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let mut mounts = File::open(mounts_path)?;
+        let mut previous = read_mount_snapshot(&mut mounts)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let stop_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if stop_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stop_signal = unsafe { OwnedFd::from_raw_fd(stop_fd) };
+        let thread_signal = stop_signal.try_clone()?;
+        let thread = thread::Builder::new()
+            .name("sdh-ludusavi-mount-watch".to_owned())
+            .spawn(move || {
+                let mut descriptors = [
+                    libc::pollfd {
+                        fd: mounts.as_raw_fd(),
+                        events: libc::POLLPRI,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: thread_signal.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                while !thread_stop.load(Ordering::Acquire) {
+                    descriptors[0].revents = 0;
+                    descriptors[1].revents = 0;
+                    let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) };
+                    if ready < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        log::debug!("Mount watcher poll failed: {error}");
+                        if wait_backoff_or_stop(
+                            thread_signal.as_raw_fd(),
+                            &thread_stop,
+                            ERROR_BACKOFF,
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if descriptors[1].revents & libc::POLLIN != 0
+                        || thread_stop.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if descriptors[0].revents & libc::POLLPRI == 0 {
+                        if descriptors[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)
+                            != 0
+                            && wait_backoff_or_stop(
+                                thread_signal.as_raw_fd(),
+                                &thread_stop,
+                                ERROR_BACKOFF,
+                            )
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    let Ok(snapshot) = read_mount_snapshot(&mut mounts) else {
+                        log::debug!("Mount watcher failed to read mount snapshot");
+                        if wait_backoff_or_stop(
+                            thread_signal.as_raw_fd(),
+                            &thread_stop,
+                            ERROR_BACKOFF,
+                        ) {
+                            break;
+                        }
+                        continue;
+                    };
+                    if snapshot == previous {
+                        continue;
+                    }
+                    let diff = diff_mounts(&previous, &snapshot);
+                    previous = snapshot;
+                    if diff.changed && !thread_stop.load(Ordering::Acquire) {
+                        generation.record_change(diff.added);
+                        if diff.added {
+                            on_add();
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            stop_signal,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let wake = 1_u64;
+        let _ = unsafe {
+            libc::write(
+                self.stop_signal.as_raw_fd(),
+                (&wake as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn stop_until(&self, deadline: Instant) -> bool {
+        self.signal_stop();
+        let mut thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(join) = thread.take() else {
+            return true;
+        };
+        while !join.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if join.is_finished() {
+            join.join().is_ok()
+        } else {
+            *thread = Some(join);
+            false
+        }
+    }
+}
+
+impl Drop for MountWatcher {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+fn read_mount_snapshot(file: &mut File) -> io::Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut snapshot = String::new();
+    file.read_to_string(&mut snapshot)?;
+    Ok(snapshot)
+}
+
+fn wait_backoff_or_stop(signal_fd: RawFd, stop: &AtomicBool, backoff: Duration) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return true;
+    }
+    let deadline = Instant::now() + backoff;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return stop.load(Ordering::Acquire);
+        }
+        let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let mut fd = libc::pollfd {
+            fd: signal_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut fd, 1, timeout_ms) };
+        if stop.load(Ordering::Acquire) || (ready > 0 && fd.revents & libc::POLLIN != 0) {
+            return true;
+        }
+        if ready == 0 {
+            return stop.load(Ordering::Acquire);
+        }
+        if ready < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return stop.load(Ordering::Acquire);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MountDiff, MountGeneration, diff_mounts};
+    use std::{
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::{MountDiff, MountGeneration, MountWatcher, diff_mounts, wait_backoff_or_stop};
 
     const BASE_MOUNTS: &str = "\
 /dev/nvme0n1p8 / ext4 rw,relatime 0 0
@@ -195,5 +401,65 @@ tmpfs /run/user/1001 tmpfs rw 0 0
         assert_eq!(generation.record_change(true), 3);
         assert_eq!(generation.current(), 3);
         assert_eq!(generation.target_add(), 3);
+    }
+
+    #[test]
+    fn watcher_returns_error_when_mounts_path_is_missing() {
+        let generation = Arc::new(MountGeneration::default());
+        let result = MountWatcher::start(
+            Path::new("/nonexistent/sdh-ludusavi-mounts"),
+            generation,
+            || {},
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn watcher_starts_on_proc_mounts_and_stops_promptly_via_eventfd() {
+        let generation = Arc::new(MountGeneration::default());
+        let watcher =
+            MountWatcher::start(Path::new("/proc/self/mounts"), generation, || {}).unwrap();
+        let started = Instant::now();
+        assert!(watcher.stop_until(Instant::now() + Duration::from_secs(1)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected prompt eventfd shutdown, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn watcher_backoff_wakes_immediately_on_stop_signal() {
+        let raw_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(raw_fd >= 0);
+        let signal = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let worker_signal = signal.try_clone().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            wait_backoff_or_stop(
+                worker_signal.as_raw_fd(),
+                &worker_stop,
+                Duration::from_secs(5),
+            )
+        });
+        thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::Release);
+        let wake = 1_u64;
+        unsafe {
+            libc::write(
+                signal.as_raw_fd(),
+                (&wake as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            );
+        }
+        assert!(handle.join().unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected backoff to wake immediately, took {:?}",
+            started.elapsed()
+        );
     }
 }
