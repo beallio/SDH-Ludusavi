@@ -15,21 +15,18 @@ use std::{
 const ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct MountDiff {
     pub changed: bool,
     pub added: bool,
 }
 
 #[derive(Default)]
-#[allow(dead_code)]
 pub(crate) struct MountGeneration {
     current: AtomicU64,
     target_add: AtomicU64,
 }
 
 impl MountGeneration {
-    #[allow(dead_code)]
     pub(crate) fn record_change(&self, added: bool) -> u64 {
         let next = self.current.fetch_add(1, Ordering::AcqRel) + 1;
         if added {
@@ -38,12 +35,10 @@ impl MountGeneration {
         next
     }
 
-    #[allow(dead_code)]
     pub(crate) fn current(&self) -> u64 {
         self.current.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn target_add(&self) -> u64 {
         self.target_add.load(Ordering::Acquire)
     }
@@ -79,7 +74,6 @@ fn removable_media_entries(mounts: &str) -> BTreeSet<(&str, &str)> {
         .collect()
 }
 
-#[allow(dead_code)]
 pub(crate) fn diff_mounts(previous: &str, current: &str) -> MountDiff {
     let prev = removable_media_entries(previous);
     let curr = removable_media_entries(current);
@@ -91,7 +85,6 @@ pub(crate) fn diff_mounts(previous: &str, current: &str) -> MountDiff {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct MountWatcher {
     stop: Arc<AtomicBool>,
     stop_signal: OwnedFd,
@@ -99,7 +92,6 @@ pub(crate) struct MountWatcher {
 }
 
 impl MountWatcher {
-    #[allow(dead_code)]
     pub(crate) fn start(
         mounts_path: &Path,
         generation: Arc<MountGeneration>,
@@ -198,7 +190,6 @@ impl MountWatcher {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
         let wake = 1_u64;
@@ -211,7 +202,6 @@ impl MountWatcher {
         };
     }
 
-    #[allow(dead_code)]
     pub(crate) fn stop_until(&self, deadline: Instant) -> bool {
         self.signal_stop();
         let mut thread = self

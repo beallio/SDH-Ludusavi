@@ -287,22 +287,18 @@ impl LudusaviOperations {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn mount_generation(&self) -> &Arc<MountGeneration> {
         &self.mount_generation
     }
 
-    #[allow(dead_code)]
     pub(crate) fn seen_mount_generation(&self) -> u64 {
         lock(&self.registry).seen_mount_generation
     }
 
-    #[allow(dead_code)]
     pub(crate) fn current_refresh_result(&self) -> Value {
         self.refresh_result(None)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn refresh_for_mount(&self) -> Result<Value, OperationError> {
         let target_marker = self.config_marker().ok();
         self.run_operation("refresh", None, || {
