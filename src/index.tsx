@@ -1,5 +1,5 @@
 import { showModal } from "@decky/ui";
-import { definePlugin, toaster } from "@decky/api";
+import { addEventListener, definePlugin, removeEventListener, toaster } from "@decky/api";
 import { FaExclamationTriangle } from "react-icons/fa";
 import type { ReactNode } from "react";
 
@@ -29,12 +29,14 @@ import {
   NotificationCategory,
   ConflictResolution,
   LifecycleCheckResult,
+  RefreshResult,
   RpcStatus,
 } from "./types";
 import { ConflictResolutionModal } from "./components/modals/ConflictResolutionModal";
 import {
   LudusaviContent
 } from "./components/qam/LudusaviContent";
+import { resolveAppliedSelection } from "./components/qam/refreshSelection";
 import { createGameLifecycleController } from "./controllers/gameLifecycleController";
 import { isRpcStatus } from "./utils/rpc";
 import { getInstalledAppIdsString } from "./utils/steam";
@@ -147,6 +149,35 @@ function logRpcStatus(result: RpcStatus, operation: string) {
   log(level, message, operation);
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidRefreshResult(payload: unknown): payload is RefreshResult {
+  if (!isPlainRecord(payload)) {
+    return false;
+  }
+  if (!Array.isArray(payload.games)) {
+    return false;
+  }
+  for (const game of payload.games) {
+    if (!isPlainRecord(game) || typeof game.name !== "string") {
+      return false;
+    }
+  }
+  if (payload.aliases !== undefined && !isPlainRecord(payload.aliases)) {
+    return false;
+  }
+  if (payload.history !== undefined && !isPlainRecord(payload.history)) {
+    return false;
+  }
+  return (
+    payload.dependency_error === null
+    || payload.dependency_error === undefined
+    || typeof payload.dependency_error === "string"
+  );
+}
+
 const dropdownStyleEl = document.createElement("style");
 dropdownStyleEl.textContent = `
   /*
@@ -230,12 +261,60 @@ export default definePlugin(() => {
     isRpcStatus,
     applySettings: (settings) => runtime.settings.applySettings(ludusaviStore, settings),
     hydrateDisplayedGame: (gameName) => ludusaviStore.hydrateDisplayedGame(gameName),
-    applyTracking: (result) => ludusaviStore.applyRefreshResult(result),
-    markTrackingFailed: () => ludusaviStore.markTrackingFailed(),
+    applyTracking: (result) => {
+      if (ludusaviStore.getSnapshot().trackingRevision > 0) {
+        return;
+      }
+      ludusaviStore.applyRefreshResult(result);
+      const snapshot = ludusaviStore.getSnapshot();
+      if (snapshot.selectedGame === "") {
+        const selection = resolveAppliedSelection({
+          games: result.games,
+          preferredGame: snapshot.settings?.selected_game,
+          liveSelection: snapshot.selectedGame,
+        });
+        if (selection.game !== "") {
+          ludusaviStore.setDisplayedGame(selection.game);
+        }
+      }
+    },
+    markTrackingFailed: () => {
+      if (ludusaviStore.getSnapshot().trackingRevision > 0) {
+        return;
+      }
+      ludusaviStore.markTrackingFailed();
+    },
     logRpcStatus,
     logUiEvent,
     logError: (message) => log("error", message),
   });
+  const trackingChangedListener = addEventListener<[unknown]>(
+    "tracking_changed",
+    (payload) => {
+      if (!isValidRefreshResult(payload)) {
+        log("warning", "Ignored malformed tracking_changed event payload", "refresh");
+        return;
+      }
+      if (typeof payload.dependency_error === "string" && payload.dependency_error.length > 0) {
+        log(
+          "warning",
+          `Ignored tracking_changed payload with dependency_error: ${payload.dependency_error}`,
+          "refresh",
+        );
+        return;
+      }
+      ludusaviStore.applyRefreshResult(payload);
+      const snapshot = ludusaviStore.getSnapshot();
+      const selection = resolveAppliedSelection({
+        games: payload.games,
+        preferredGame: snapshot.settings?.selected_game,
+        liveSelection: snapshot.selectedGame,
+      });
+      if (selection.game !== snapshot.selectedGame) {
+        ludusaviStore.setDisplayedGame(selection.game);
+      }
+    },
+  );
   const cssLoaderThemeRefresh = startCssLoaderThemeRefresh({
     consumeChange: consumeThemeRefreshNeededCall,
     resetThemes: resetCssLoaderThemes,
@@ -298,6 +377,7 @@ export default definePlugin(() => {
     alwaysRender: true,
     onDismount() {
       logUiEvent("plugin_dismounting", {}, "info");
+      removeEventListener("tracking_changed", trackingChangedListener);
       startupHydration.dispose();
       cssLoaderThemeRefresh.dispose();
       updatePoller.dispose();
