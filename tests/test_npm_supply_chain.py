@@ -160,9 +160,7 @@ def test_local_hooks_run_frontend_supply_chain_checks() -> None:
 
 
 def test_known_package_lock_gap_is_documented() -> None:
-    review = (ROOT / "docs" / "review" / "npm_known_potential_vulnerability.md").read_text(
-        encoding="utf-8"
-    )
+    review = (ROOT / "DEVELOPMENT.md").read_text(encoding="utf-8")
 
     assert "Known Potential Vulnerability" in review
     assert "package-lock.json" in review

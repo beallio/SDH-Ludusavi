@@ -3079,3 +3079,120 @@ def test_native_sdk_protocol_positive_control() -> None:
         finally:
             harness.close()
     assert process is not None and process.returncode == 0
+
+
+@pytest.mark.contract_core
+def test_removable_drive_mount_emits_tracking_changed_and_unmount_invalidates_cache() -> None:
+    if not Path("/run/media").is_dir():
+        pytest.skip("/run/media directory is absent on this host")
+    probe = subprocess.run(
+        ["unshare", "-Urm", "true"],
+        capture_output=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("unprivileged user/mount namespaces are unavailable")
+
+    helper = """
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.environ["SDH_REPO_ROOT"])
+from tests.contract.harness import ContractHarness
+
+subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run/media"], check=True)
+mount_dir = Path("/run/media/deck/SDHTEST")
+mount_dir.mkdir(parents=True, exist_ok=True)
+
+initial_preview = {"games": {}}
+mounted_preview = {
+    "games": {
+        "Celeste": {
+            "steamId": "504230",
+            "files": {"/run/media/deck/SDHTEST/save.dat": {"bytes": 8}},
+        }
+    }
+}
+backups_empty = {"games": {}}
+
+harness = ContractHarness(
+    scenario={
+        "flatpak": {
+            "responses": {
+                "backup_preview": {"json": initial_preview},
+                "backups": {"json": backups_empty},
+            }
+        }
+    }
+).start()
+try:
+    ok, first = harness.call("refresh_games", False, "")
+    assert ok and first["dependency_error"] is None, first
+    assert first["games"] == [], first
+
+    harness.set_scenario(
+        {
+            "flatpak": {
+                "responses": {
+                    "backup_preview": {"json": mounted_preview},
+                    "backups": {"json": backups_empty},
+                }
+            }
+        }
+    )
+    subprocess.run(["mount", "-t", "tmpfs", "sdcard", str(mount_dir)], check=True)
+    deadline = time.monotonic() + 8.0
+    tracking_events = []
+    while time.monotonic() < deadline:
+        tracking_events = [
+            event for event in harness.events if event.get("event") == "tracking_changed"
+        ]
+        if tracking_events:
+            break
+        time.sleep(0.1)
+    assert len(tracking_events) == 1, f"expected tracking_changed event, got {harness.events!r}"
+    payload = tracking_events[0]["args"][0]
+    assert payload["dependency_error"] is None, payload
+    assert [g["name"] for g in payload["games"]] == ["Celeste"], payload
+
+    ok, current_after_mount = harness.call("is_game_cache_current", "")
+    assert ok and current_after_mount is True, current_after_mount
+
+    subprocess.run(["umount", str(mount_dir)], check=True)
+    deadline = time.monotonic() + 3.0
+    current_after_umount = True
+    while time.monotonic() < deadline:
+        ok, current_after_umount = harness.call("is_game_cache_current", "")
+        assert ok
+        if not current_after_umount:
+            break
+        time.sleep(0.05)
+    assert current_after_umount is False, "unmount did not invalidate cache"
+
+    time.sleep(2.5)
+    tracking_events_after = [
+        event for event in harness.events if event.get("event") == "tracking_changed"
+    ]
+    assert len(tracking_events_after) == 1, f"unmount must not trigger refresh: {tracking_events_after!r}"
+finally:
+    try:
+        if harness.process is not None:
+            harness.stop()
+    finally:
+        harness.close()
+"""
+    env = os.environ.copy()
+    env["SDH_REPO_ROOT"] = str(Path(__file__).resolve().parents[2])
+    result = subprocess.run(
+        ["unshare", "-Urm", sys.executable, "-c", helper],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

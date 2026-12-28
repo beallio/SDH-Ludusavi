@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use crate::{
     history::valid_history_entry,
     lifecycle::{TimestampDirection, timestamp_direction},
+    mount_watcher::MountWatcher,
     operations::{LudusaviOperations, LudusaviPaths, OperationError},
     persistence::{
         StateLock, ensure_private_directory, existing_mode, read_object, write_json_atomic,
@@ -45,9 +46,10 @@ pub struct BackendService {
     state_lock: Arc<StateLock>,
     settings: Mutex<Map<String, Value>>,
     shortcut_id: AtomicI64,
-    operations: LudusaviOperations,
+    operations: Arc<LudusaviOperations>,
     updater: PluginUpdater,
     syncthing: Arc<SyncthingWatchManager>,
+    mount_refresh: Arc<MountRefreshCoordinator>,
     watchdog: ProcessWatchdog,
     debug_logging: AtomicBool,
     logs: Mutex<VecDeque<Value>>,
@@ -99,7 +101,7 @@ impl BackendService {
         };
         let debug_logging = setting_bool(&settings, "debug_logging", true);
         let history = normalize_history(cache.get("game_history"));
-        let operations = LudusaviOperations::new(
+        let operations = Arc::new(LudusaviOperations::new(
             cache_path.clone(),
             Arc::clone(&state_lock),
             &cache,
@@ -109,7 +111,7 @@ impl BackendService {
                 &env.home,
                 std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             ),
-        );
+        ));
         let updater = PluginUpdater::new(
             Arc::clone(&state_lock),
             cache_path.clone(),
@@ -134,6 +136,7 @@ impl BackendService {
             operations,
             updater,
             syncthing: Arc::new(SyncthingWatchManager::default()),
+            mount_refresh: Arc::new(MountRefreshCoordinator::default()),
             watchdog: ProcessWatchdog::default(),
             debug_logging: AtomicBool::new(debug_logging),
             logs: Mutex::new(VecDeque::with_capacity(LOG_LIMIT)),
@@ -150,7 +153,11 @@ impl BackendService {
         Ok(service)
     }
 
-    pub fn startup(&self, env: &Env) {
+    pub fn startup(
+        self: &Arc<Self>,
+        env: &Env,
+        emit_tracking_changed: Arc<dyn Fn(Value) + Send + Sync>,
+    ) {
         let result = crate::status_theme::install_status_theme(
             &env.plugin_dir.join("theme"),
             &env.decky_home,
@@ -181,6 +188,19 @@ impl BackendService {
                 None,
             );
         }
+        let weak = Arc::downgrade(self);
+        self.mount_refresh.start(
+            Path::new("/proc/self/mounts"),
+            Arc::clone(&self.operations),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            emit_tracking_changed,
+            Arc::new(move |level, message| {
+                if let Some(service) = weak.upgrade() {
+                    service.log(level, message, Some("refresh"), None);
+                }
+            }),
+        );
     }
 
     fn consume_theme_refresh_needed(&self) -> bool {
@@ -232,11 +252,29 @@ impl BackendService {
 
     async fn shutdown_until(&self, deadline: Instant) -> bool {
         self.calls.stop_admission();
+        self.mount_refresh.signal_stop();
         self.operations.cancel_processes();
         let tokio_deadline = tokio::time::Instant::from_std(deadline);
         let calls_stopped = self.calls.wait_for_drain_until(tokio_deadline).await;
-        let processes_exited = calls_stopped && self.operations.processes_exited();
-        let watchdog_stopped = if calls_stopped && processes_exited {
+        let mount_refresh = Arc::clone(&self.mount_refresh);
+        let mount_stopped = matches!(
+            tokio::time::timeout_at(
+                tokio_deadline,
+                tokio::task::spawn_blocking(move || mount_refresh.join_until(deadline))
+            )
+            .await,
+            Ok(Ok(true))
+        );
+        if !mount_stopped {
+            self.log(
+                "warning",
+                "Removable-drive refresh did not stop before the unload deadline",
+                None,
+                None,
+            );
+        }
+        let processes_exited = calls_stopped && mount_stopped && self.operations.processes_exited();
+        let watchdog_stopped = if calls_stopped && mount_stopped && processes_exited {
             let watchdog = self.watchdog.clone();
             matches!(
                 tokio::time::timeout_at(
@@ -255,7 +293,7 @@ impl BackendService {
             );
             false
         };
-        if calls_stopped && processes_exited && !watchdog_stopped {
+        if calls_stopped && mount_stopped && processes_exited && !watchdog_stopped {
             self.log(
                 "error",
                 "Launch-gate shutdown could not confirm guarded callbacks; retaining launch gates (reason=cancellation_unconfirmed retained_gate=true)",
@@ -280,7 +318,7 @@ impl BackendService {
                 None,
             );
         }
-        calls_stopped && processes_exited && watchdog_stopped && watches_stopped
+        calls_stopped && mount_stopped && processes_exited && watchdog_stopped && watches_stopped
     }
     pub fn unavailable_reply(method: &str) -> Value {
         getter_fallback(method)
@@ -1661,6 +1699,213 @@ impl Drop for ActiveCall {
     }
 }
 
+type TrackingEmitter = Arc<dyn Fn(Value) + Send + Sync>;
+type RefreshLogger = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+#[derive(Default)]
+struct MountRefreshState {
+    stopping: bool,
+    watcher: Option<MountWatcher>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct MountRefreshCoordinator {
+    state: Mutex<MountRefreshState>,
+    wake: Condvar,
+}
+
+impl MountRefreshCoordinator {
+    fn notify(&self) {
+        self.wake.notify_all();
+    }
+
+    fn is_stopping(&self) -> bool {
+        lock(&self.state).stopping
+    }
+
+    fn signal_stop(&self) {
+        let mut state = lock(&self.state);
+        state.stopping = true;
+        if let Some(watcher) = &state.watcher {
+            watcher.signal_stop();
+        }
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    fn wait_for(&self, duration: Duration) -> bool {
+        let state = lock(&self.state);
+        if state.stopping {
+            return true;
+        }
+        let (state, _) = self
+            .wake
+            .wait_timeout_while(state, duration, |state| !state.stopping)
+            .unwrap_or_else(|error| error.into_inner());
+        state.stopping
+    }
+
+    fn join_until(&self, deadline: Instant) -> bool {
+        self.signal_stop();
+        let (watcher, worker) = {
+            let mut state = lock(&self.state);
+            (state.watcher.take(), state.worker.take())
+        };
+        let watcher_stopped = watcher.is_none_or(|watcher| {
+            let stopped = watcher.stop_until(deadline);
+            if !stopped {
+                lock(&self.state).watcher = Some(watcher);
+            }
+            stopped
+        });
+        let worker_stopped = worker.is_none_or(|join| {
+            while !join.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if join.is_finished() {
+                join.join().is_ok()
+            } else {
+                lock(&self.state).worker = Some(join);
+                false
+            }
+        });
+        watcher_stopped && worker_stopped
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        mounts_path: &Path,
+        operations: Arc<LudusaviOperations>,
+        debounce: Duration,
+        retry_interval: Duration,
+        on_emit: TrackingEmitter,
+        on_log: RefreshLogger,
+    ) {
+        {
+            let state = lock(&self.state);
+            if state.stopping || state.worker.is_some() {
+                return;
+            }
+        }
+        let coordinator = Arc::clone(self);
+        let worker_ops = Arc::clone(&operations);
+        let worker_log = Arc::clone(&on_log);
+        let worker_handle = match std::thread::Builder::new()
+            .name("sdh-ludusavi-mount-refresh".to_owned())
+            .spawn(move || {
+                let mut handled_add_generation = worker_ops.seen_mount_generation();
+                loop {
+                    {
+                        let mut state = lock(&coordinator.state);
+                        while !state.stopping
+                            && handled_add_generation >= worker_ops.mount_generation().target_add()
+                        {
+                            state = coordinator
+                                .wake
+                                .wait(state)
+                                .unwrap_or_else(|error| error.into_inner());
+                        }
+                        if state.stopping {
+                            break;
+                        }
+                    }
+                    if coordinator.wait_for(debounce) {
+                        break;
+                    }
+                    while !coordinator.is_stopping() {
+                        let target = worker_ops.mount_generation().target_add();
+                        if handled_add_generation >= target {
+                            break;
+                        }
+                        if worker_ops.seen_mount_generation() >= target {
+                            if !coordinator.is_stopping() {
+                                on_emit(worker_ops.current_refresh_result());
+                            }
+                            handled_add_generation = worker_ops.seen_mount_generation();
+                            break;
+                        }
+                        match worker_ops.refresh_for_mount() {
+                            Ok(result) => {
+                                if !coordinator.is_stopping() {
+                                    on_emit(result);
+                                }
+                                handled_add_generation = worker_ops.seen_mount_generation();
+                                break;
+                            }
+                            Err(OperationError::Locked(_)) => {
+                                if coordinator.wait_for(retry_interval) {
+                                    return;
+                                }
+                            }
+                            Err(OperationError::Failed(error)) => {
+                                worker_log(
+                                    "warning",
+                                    &format!("Removable-drive refresh failed: {error}"),
+                                );
+                                handled_add_generation = target;
+                                break;
+                            }
+                            Err(OperationError::Cancelled) => {
+                                handled_add_generation = target;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                on_log(
+                    "warning",
+                    &format!("Could not start removable-drive refresh worker: {error}"),
+                );
+                return;
+            }
+        };
+        {
+            let mut state = lock(&self.state);
+            if state.stopping {
+                drop(state);
+                self.wake.notify_all();
+                let _ = worker_handle.join();
+                return;
+            }
+            state.worker = Some(worker_handle);
+        }
+
+        let notify_target = Arc::clone(self);
+        match MountWatcher::start(
+            mounts_path,
+            Arc::clone(operations.mount_generation()),
+            move || notify_target.notify(),
+        ) {
+            Ok(watcher) => {
+                let mut state = lock(&self.state);
+                if state.stopping {
+                    drop(state);
+                    watcher.signal_stop();
+                    let _ = watcher.stop_until(Instant::now() + Duration::from_secs(1));
+                } else {
+                    state.watcher = Some(watcher);
+                }
+            }
+            Err(error) => {
+                on_log(
+                    "warning",
+                    &format!("Could not watch /proc/self/mounts for removable drives: {error}"),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for MountRefreshCoordinator {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -2156,6 +2401,355 @@ esac
                 .to_string()
                 .contains("retained_gate=true"),
             "shutdown deadline was not reported as retaining launch gates"
+        );
+    }
+
+    fn write_mount_test_ludusavi(
+        directory: &std::path::Path,
+        preview_body: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let config_path = directory.join("config.yaml");
+        fs::write(&config_path, "backup: {}\n").unwrap();
+        let call_log = directory.join("calls.log");
+        let flatpak = directory.join("flatpak");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+case "$5" in
+  --version) echo "ludusavi 0.31.0" ;;
+  config)
+    if [ "$6" = path ]; then
+      printf '%s\n' "{config}"
+    else
+      printf '%s\n' '{{"customGames":[]}}'
+    fi
+    ;;
+  backup)
+    {preview_body}
+    ;;
+  backups)
+    printf '%s\n' '{{"games":{{"Hades":{{"backups":[{{"name":"b1"}}]}}}}}}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            log = call_log.display(),
+            config = config_path.display(),
+        );
+        fs::write(&flatpak, script).unwrap();
+        fs::set_permissions(&flatpak, fs::Permissions::from_mode(0o755)).unwrap();
+        (flatpak, call_log)
+    }
+
+    fn count_preview_invocations(call_log: &std::path::Path) -> usize {
+        fs::read_to_string(call_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("backup --preview"))
+            .count()
+    }
+
+    fn start_test_mount_worker(
+        service: &Arc<BackendService>,
+        mounts_path: &std::path::Path,
+        debounce: Duration,
+        retry_interval: Duration,
+    ) -> Arc<std::sync::Mutex<Vec<Value>>> {
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let emit_sink = Arc::clone(&emitted);
+        let weak = Arc::downgrade(service);
+        service.mount_refresh.start(
+            mounts_path,
+            Arc::clone(&service.operations),
+            debounce,
+            retry_interval,
+            Arc::new(move |payload| {
+                emit_sink.lock().unwrap().push(payload);
+            }),
+            Arc::new(move |level, message| {
+                if let Some(service) = weak.upgrade() {
+                    service.log(level, message, Some("refresh"), None);
+                }
+            }),
+        );
+        emitted
+    }
+
+    #[test]
+    fn mount_worker_retries_after_lock_contention_and_emits_tracking_changed() {
+        let (directory, service) = test_service();
+        let (flatpak, call_log) = write_mount_test_ludusavi(
+            directory.path(),
+            r#"printf '%s\n' '{"games":{"Hades":{"files":{"save":{}},"decision":"Same","steamId":"300"}}}'"#,
+        );
+        service.operations.use_ludusavi_test_command(flatpak);
+        let emitted = start_test_mount_worker(
+            &service,
+            std::path::Path::new("/proc/self/mounts"),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+
+        let guard = service.operations.hold_operation_lock_for_test();
+        service.operations.mount_generation().record_change(true);
+        service.mount_refresh.notify();
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(count_preview_invocations(&call_log), 0);
+        assert!(emitted.lock().unwrap().is_empty());
+
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while emitted.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count_preview_invocations(&call_log), 1);
+        let events = emitted.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["games"][0]["name"], "Hades");
+        assert_eq!(events[0]["dependency_error"], json!(null));
+        assert_eq!(service.operations.seen_mount_generation(), 1);
+        assert!(
+            service
+                .mount_refresh
+                .join_until(Instant::now() + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn mount_worker_stops_retrying_on_non_contention_failure_and_leaves_cache_stale() {
+        let (directory, service) = test_service();
+        let (flatpak, call_log) = write_mount_test_ludusavi(directory.path(), "exit 1");
+        service.operations.use_ludusavi_test_command(flatpak);
+        let emitted = start_test_mount_worker(
+            &service,
+            std::path::Path::new("/proc/self/mounts"),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+
+        service.operations.mount_generation().record_change(true);
+        service.mount_refresh.notify();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while count_preview_invocations(&call_log) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            count_preview_invocations(&call_log),
+            1,
+            "non-contention failure must not retry"
+        );
+        assert!(emitted.lock().unwrap().is_empty());
+        assert_eq!(service.operations.seen_mount_generation(), 0);
+        assert!(
+            service
+                .get_recent_logs()
+                .to_string()
+                .contains("Removable-drive refresh failed")
+        );
+        assert!(
+            service
+                .mount_refresh
+                .join_until(Instant::now() + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn mount_worker_runs_single_scan_for_zero_detected_games() {
+        let (directory, service) = test_service();
+        let (flatpak, call_log) =
+            write_mount_test_ludusavi(directory.path(), r#"printf '%s\n' '{"games":{}}'"#);
+        service.operations.use_ludusavi_test_command(flatpak);
+        let emitted = start_test_mount_worker(
+            &service,
+            std::path::Path::new("/proc/self/mounts"),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+
+        service.operations.mount_generation().record_change(true);
+        service.mount_refresh.notify();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while emitted.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(count_preview_invocations(&call_log), 1);
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+        assert_eq!(emitted.lock().unwrap()[0]["games"], json!([]));
+        assert_eq!(service.operations.seen_mount_generation(), 1);
+        assert!(
+            service
+                .mount_refresh
+                .join_until(Instant::now() + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn mount_removal_does_not_wake_worker_and_leaves_cache_stale() {
+        let (directory, service) = test_service();
+        let (flatpak, call_log) = write_mount_test_ludusavi(
+            directory.path(),
+            r#"printf '%s\n' '{"games":{"Hades":{"files":{"save":{}},"decision":"Same","steamId":"300"}}}'"#,
+        );
+        service.operations.use_ludusavi_test_command(flatpak);
+        service.operations.refresh_games(false, Some("300"));
+        assert_eq!(count_preview_invocations(&call_log), 1);
+        let emitted = start_test_mount_worker(
+            &service,
+            std::path::Path::new("/proc/self/mounts"),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+
+        service.operations.mount_generation().record_change(false);
+        service.mount_refresh.notify();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(count_preview_invocations(&call_log), 1);
+        assert!(emitted.lock().unwrap().is_empty());
+        assert!(!service.operations.is_game_cache_current(Some("300")));
+        assert!(
+            service
+                .mount_refresh
+                .join_until(Instant::now() + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn mount_worker_rescans_on_mid_scan_add_but_not_mid_scan_removal() {
+        let (directory, service) = test_service();
+        let scan1_entered = directory.path().join("scan1.entered");
+        let scan1_release = directory.path().join("scan1.release");
+        let scan2_entered = directory.path().join("scan2.entered");
+        let scan2_release = directory.path().join("scan2.release");
+        let preview_body = format!(
+            r#"
+if [ ! -f "{s1e}" ]; then
+  : > "{s1e}"
+  i=0
+  while [ ! -f "{s1r}" ] && [ "$i" -lt 300 ]; do sleep 0.01; i=$((i + 1)); done
+elif [ ! -f "{s2e}" ]; then
+  : > "{s2e}"
+  i=0
+  while [ ! -f "{s2r}" ] && [ "$i" -lt 300 ]; do sleep 0.01; i=$((i + 1)); done
+fi
+printf '%s\n' '{{"games":{{"Hades":{{"files":{{"save":{{}}}},"decision":"Same","steamId":"300"}}}}}}'
+"#,
+            s1e = scan1_entered.display(),
+            s1r = scan1_release.display(),
+            s2e = scan2_entered.display(),
+            s2r = scan2_release.display(),
+        );
+        let (flatpak, call_log) = write_mount_test_ludusavi(directory.path(), &preview_body);
+        service.operations.use_ludusavi_test_command(flatpak);
+        let emitted = start_test_mount_worker(
+            &service,
+            std::path::Path::new("/proc/self/mounts"),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+
+        // First mount add starts scan 1.
+        service.operations.mount_generation().record_change(true);
+        service.mount_refresh.notify();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !scan1_entered.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(scan1_entered.exists());
+
+        // Mid-scan ADD must trigger a follow-up scan 2.
+        service.operations.mount_generation().record_change(true);
+        service.mount_refresh.notify();
+        fs::write(&scan1_release, b"go").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !scan2_entered.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            scan2_entered.exists(),
+            "mid-scan add did not trigger scan 2"
+        );
+
+        // Mid-scan REMOVAL must NOT trigger a scan 3, while leaving cache stale.
+        service.operations.mount_generation().record_change(false);
+        fs::write(&scan2_release, b"go").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while emitted.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(count_preview_invocations(&call_log), 2);
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+        assert_eq!(service.operations.seen_mount_generation(), 2);
+        assert_eq!(service.operations.mount_generation().current(), 3);
+        assert!(!service.operations.is_game_cache_current(Some("300")));
+        assert!(
+            service
+                .mount_refresh
+                .join_until(Instant::now() + Duration::from_secs(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_mount_worker_blocked_in_retry_wait() {
+        let (directory, service) = test_service();
+        let (flatpak, _) =
+            write_mount_test_ludusavi(directory.path(), r#"printf '%s\n' '{"games":{}}'"#);
+        service.operations.use_ludusavi_test_command(flatpak);
+        let _emitted = start_test_mount_worker(
+            &service,
+            std::path::Path::new("/proc/self/mounts"),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+        );
+        assert!(super::lock(&service.mount_refresh.state).worker.is_some());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_ops = Arc::clone(&service.operations);
+        let holder = thread::spawn(move || {
+            let _guard = lock_ops.hold_operation_lock_for_test();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        service.operations.mount_generation().record_change(true);
+        service.mount_refresh.notify();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = Instant::now();
+        assert!(service.shutdown().await);
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(super::lock(&service.mount_refresh.state).worker.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "shutdown waited on retry backoff: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn missing_mounts_file_logs_warning_without_failing_startup() {
+        let (_directory, service) = test_service();
+        let _emitted = start_test_mount_worker(
+            &service,
+            std::path::Path::new("/nonexistent/sdh-ludusavi-mounts"),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+        assert!(
+            service
+                .get_recent_logs()
+                .to_string()
+                .contains("Could not watch /proc/self/mounts")
+        );
+        assert!(
+            service
+                .mount_refresh
+                .join_until(Instant::now() + Duration::from_secs(1))
         );
     }
 }

@@ -60,7 +60,29 @@ async fn run() -> io::Result<()> {
             if let Some(service) = startup_service.get() {
                 let service = Arc::clone(service);
                 let env = context.env().clone();
-                if let Err(error) = tokio::task::spawn_blocking(move || service.startup(&env)).await {
+                let runtime = tokio::runtime::Handle::current();
+                let emit_context = context.clone();
+                let emitter: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |payload: Value| {
+                    let emit_context = emit_context.clone();
+                    match runtime.block_on(async move {
+                        tokio::time::timeout(
+                            Duration::from_millis(500),
+                            emit_context.emit("tracking_changed", vec![payload]),
+                        )
+                        .await
+                    }) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            log::debug!("Could not emit tracking_changed event: {error}");
+                        }
+                        Err(_) => {
+                            log::debug!("Timed out emitting tracking_changed event");
+                        }
+                    }
+                });
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || service.startup(&env, emitter)).await
+                {
                     log::error!("Backend startup task failed: {error}");
                 }
             }
