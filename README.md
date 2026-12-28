@@ -69,7 +69,7 @@ You can still use **Force Backup** and **Browse Backups** when Automatic Sync is
 
 Ludusavi keeps its settings in `~/.config/ludusavi` (a folder in your home directory). If you used the Ludusavi Flatpak before, the plugin copies your Ludusavi settings and game list from it the first time it starts Ludusavi, so you do not need to set anything up again. It never replaces settings that are already there, and your backup folder does not move.
 
-If a game is missing from the list, check that Ludusavi recognizes it, then choose **Refresh Games** in the plugin. Automatic Sync cannot restore a game until a backup exists.
+If a game is missing from the list, check that Ludusavi recognizes it, then choose **Refresh Games** in the plugin. Inserting an SD card or external drive refreshes the game list automatically. Automatic Sync cannot restore a game until a backup exists.
 
 ## Understand the save status
 

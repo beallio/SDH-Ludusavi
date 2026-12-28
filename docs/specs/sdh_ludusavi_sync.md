@@ -49,10 +49,32 @@ are preserved across updates.
 
 The persisted state includes settings, cached game metadata, normalized Steam app
 membership metadata, and a backend-owned Ludusavi config modification marker. The cache
-is valid for fast QAM open only when the Steam app marker and Ludusavi config marker
-still match the current runtime state. The Ludusavi marker is based on the active config
-file's `st_mtime_ns` value.
+is valid for fast QAM open only when the Steam app marker, the Ludusavi config marker,
+and the in-memory removable-drive mount generation still match the current runtime state.
+The Ludusavi marker is based on the active config file's `st_mtime_ns` value.
 Game lists returned after refresh or from cache are ordered by Unicode casefolded title.
+
+The backend monitors `/proc/self/mounts` (`POLLPRI`) for mount entries whose mount point
+matches `/run/media/<user>/<volume>` (exactly two non-empty path segments under
+`/run/media/`, comparing `(source, mount_point)` pairs so device replacements and stacked
+mounts count as additions). Matching additions and removals increment an in-memory
+`mount_generation` counter (initialized to match the loaded registry at startup and never
+persisted to `cache.json`); additions also advance `target_add`. Only a successful full
+scan—sampling `mount_generation` *before* invoking Ludusavi—may advance the registry's
+`seen_mount_generation`. Targeted refreshes after backups/restores and failed scans never
+advance `seen_mount_generation`, so a pending or mid-scan mount event leaves the cache
+stale until a full scan succeeds.
+
+On a matching mount addition, a backend refresh worker waits ~2 seconds to coalesce bursts
+and allow Steam library registration, then runs one non-forced full scan (preserving stored
+`installed_app_ids`) if `seen_mount_generation` is still behind `target_add`. On lock
+contention (`OperationError::Locked`), the worker retries after ~2 seconds until the
+generation is covered or shutdown begins; on non-contention failures, it logs once and
+stops retrying until a newer mount addition arrives while leaving the cache stale. On
+success, the backend emits the `tracking_changed` Decky event with the `RefreshResult`
+object as its single argument, which the frontend validates and applies directly to the
+store (reconciling `selectedGame` silently without calling `refresh_games`). Removals bump
+`mount_generation` without waking the worker.
 
 `installed_app_ids` is treated as frontend-provided input. The backend must bound,
 parse, deduplicate, and sort it before comparison or persistence. Malformed or oversized
@@ -83,12 +105,15 @@ or version probe can run at a time.
 
 On game start, the backend skips when automatic sync is disabled, the game is
 unmatched, no backup exists, an operation is running, or recency cannot be determined
-conservatively. It restores only when Ludusavi output clearly reports backup data
-newer than local saves.
+conservatively. If a game lookup misses while `seen_mount_generation` differs from the
+current removable-drive `mount_generation`, the backend performs one full refresh before
+treating the game as unmatched. It restores only when Ludusavi output clearly reports
+backup data newer than local saves.
 
 On game exit, the backend skips when automatic sync is disabled, the game is unmatched,
-or an operation is running. Otherwise it backs up the matched game and refreshes the
-cached status.
+or an operation is running (including the narrow window where a background removable-drive
+scan acquires the operation lock between `check_game_exit` and `backup_game_on_exit`).
+Otherwise it backs up the matched game and refreshes the cached status.
 
 ### Syncthing Activity Monitoring
 
